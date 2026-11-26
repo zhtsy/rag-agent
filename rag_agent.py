@@ -2656,18 +2656,29 @@ def _sources_from_turn(turn_messages: Sequence[BaseMessage]) -> List[str]:
     这里直接从本轮检索结果的【来源：xxx】里抽，比让模型自己编更准。
     """
     out: List[str] = []
+    used_calc = False
     for msg in turn_messages:
         if not isinstance(msg, ToolMessage) or not isinstance(msg.content, str):
             continue
+        tool_name = getattr(msg, "name", "")
         # list_laws 给的是法规目录，正文里本来就没有【来源：】——它不是检索结果。
         # 不补这一条，一次正确的目录查询会被判成 ungrounded（sources 空 + 有答案
         # = "无证据硬答"），而实际上每个字都来自索引元数据。
-        if getattr(msg, "name", "") == "list_laws" and "知识库法规目录" not in out:
+        if tool_name == "list_laws" and "知识库法规目录" not in out:
             out.append("知识库法规目录")
+        elif tool_name == "calculate":
+            used_calc = True
         for raw in _SOURCE_TAG_RE.findall(msg.content):
             name = _norm_source_name(raw)
             if name and name not in out:
                 out.append(name)
+
+    # 纯算术题：答案的唯一依据就是计算器本身，返回里当然没有【来源：】。
+    # 不补这一条会被判成 ungrounded（有答案 + sources 空 = 无证据硬答），
+    # 但它不是编的，是算的。只在**没有任何检索来源**时才补——「先算金额再查法条」
+    # 那种题已经有法条来源了，多挂一个计算器只会让来源列表变吵。
+    if not out and used_calc:
+        out.append("计算器")
     return out
 
 
