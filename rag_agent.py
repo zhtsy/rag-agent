@@ -2296,6 +2296,19 @@ async def agent_node(state: AgentState, config: RunnableConfig = None):
 
     current_entities = _law_entities_in(last_user_msg)
     prev_entities = _ENTITY_MEMORY.get(thread_id, [])
+    # 进程重启（或换了 worker）后 _ENTITY_MEMORY 是空的，而 checkpoint 只恢复
+    # messages，不会恢复这份实体表——于是重启后第一句「它的期限呢」就消解不了。
+    # 只在"这句话确实有代词"时才去 MySQL 补一次：一次查询换回代词消解能力，
+    # 而常规问句（自带法名）根本用不到 prev_entities，不该为它付这次 IO。
+    if not prev_entities and _has_pronoun(last_user_msg) and _mem.enabled_for(thread_id):
+        try:
+            stored = _mem.load_entities(thread_id) or []
+        except Exception:  # noqa: BLE001
+            stored = []
+        if stored:
+            prev_entities = list(stored)
+            _ENTITY_MEMORY[thread_id] = prev_entities
+            logger.info(f"🧠 实体记忆从持久化恢复 {prev_entities}（进程内为空，重启后首次代词提问）")
 
     # 多轮话题判定（topic_guard）。判两件事：这轮要不要沿用上轮实体做代词消解、
     # 生成时要不要拼旧摘要。判错了的代价不对称：
