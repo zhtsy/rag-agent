@@ -45,8 +45,15 @@ from typing import Any, Dict, List, Optional
 
 # 开关：默认开。RAG_TRACE_LOG=0 可整体关掉（评测跑批时嫌吵就关）。
 _ENABLED = os.environ.get("RAG_TRACE_LOG", "1").strip().lower() not in ("0", "false", "no", "off")
-# 可选：同时落一份 JSONL 到文件，供 trace_stats.py 算 P50/P95。
-_FILE = os.environ.get("RAG_TRACE_FILE", "").strip()
+
+
+def _file_path() -> str:
+    """trace 落盘路径，每次现读环境变量。
+
+    不在模块加载时读一次：obs 被 main1 先 import、.env 后加载的顺序很常见，
+    读早了就永远是空串，表现为"配了 RAG_TRACE_FILE 却不落盘"——而且不报错。
+    """
+    return (os.environ.get("RAG_TRACE_FILE") or "").strip()
 
 QUESTION_MAX = 40   # 日志里只留问题前缀：够定位，又不会把长文档灌进日志
 
@@ -134,9 +141,10 @@ def stage(name: str):
 def _emit(record: Dict[str, Any]) -> None:
     line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
     print(line, flush=True)
-    if _FILE:
+    path = _file_path()
+    if path:
         try:
-            with open(_FILE, "a", encoding="utf-8") as f:
+            with open(path, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
         except OSError:
             pass                  # 落盘失败不能影响主流程，日志而已

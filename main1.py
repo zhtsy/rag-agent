@@ -49,6 +49,7 @@ import evidence as _evidence   # 检索字符串 → 结构化证据；/search �
 import obs as _obs   # 请求级 request_id + 分阶段耗时，收尾打一行 JSON（见 obs.py）
 import law_graph as _law_graph             # 条文引用图；/health 只读它的状态
 import retrieval_cache as _retrieval_cache   # 检索结果缓存；/health 暴露它的统计
+import redis_checkpoint as _ckpt             # 检查点后端（redis / memory）；/health 暴露当前用的是哪个
 import auth                      # 密码哈希 / 令牌签名 / 登录限流（纯标准库，见 auth.py）
 import app_store                 # 用户与对话归档（SQLite，见 app_store.py 的"为什么另起一张库"）
 
@@ -245,6 +246,9 @@ def health():
         # 「某条被谁援引」类问题都拿不到图证据，而问答照常返回 200 ——
         # 这是一类**看起来一切正常**的静默故障，只能靠这个字段看出来。
         "law_graph": _law_graph.stats(),
+        # 检查点后端。backend=memory 意味着"进程一重启，多轮上下文就断"，
+        # 而接口依然一路 200 —— 和 law_graph.loaded=false 是同一类静默故障。
+        "checkpointer": _ckpt.describe_state(),
     }
 
 

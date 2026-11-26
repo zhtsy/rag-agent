@@ -14,6 +14,7 @@ D. 记忆：会话轮次与实体记忆落 MySQL（重启/换 worker 后回填�
 """
 
 import asyncio
+import ast
 import os
 # 本地运行环境预设：必须在 torch/FlagEmbedding 之前导入。
 # 它是**可选**的——云端容器不需要（线程数/联网策略由镜像和 compose 决定），
@@ -59,6 +60,7 @@ from confidence import (
 import faithfulness as _fa
 # 多轮话题判定（见 topic_guard.py）：决定这一轮要不要拼摘要、能不能沿用上轮实体。
 import topic_guard as _tg
+import tool_router as _tr   # 确定性工具路由（「库里有哪些法」这类元问题），纯函数可单测
 # 可观测性：请求级 request_id + 分阶段耗时（见 obs.py 顶部说明）
 import obs as _obs
 # 选块策略：窗口/门槛/加成/top-k 与"是否检索落空"的判定全在这里，
@@ -108,7 +110,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, END
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
-from langgraph.checkpoint.memory import MemorySaver
+import redis_checkpoint as _ckpt   # Redis 持久化检查点；连不上自动退回进程内，见该文件头
 from langchain_chroma import Chroma
 from pydantic import BaseModel, Field
 from langchain_core.output_parsers import PydanticOutputParser
@@ -1203,6 +1205,162 @@ def search_knowledge_base(query: str = "", original_query: str = "") -> str:
     return result
 
 
+@tool
+def get_article_text(law: str, article: str) -> str:
+    """按「法名 + 条号」精确取出一条文言的原文。不走向量召回，也不重排序。
+
+    什么时候用：
+      · 用户同时点出了法律名称和条号，例如「《劳动合同法》第十九条怎么规定的」
+      · 需要引用原话、一个字都不能改时
+    什么时候不要用：
+      · 用户只描述内容、没说条号（例如「试用期最长多久」）→ 用 search_knowledge_base
+      · 问「哪条规定了……」这种条号未知的问题 → 也要先检索
+
+    参数：
+      law：法律名称，全称简称都行，不要带书名号。例：劳动合同法 / 中华人民共和国劳动合同法
+      article：条号，写数字即可。例：19，或「第十九条」也可以
+    """
+    name = (law or "").strip().strip("《》<>\"' ")
+    no = (article or "").strip().strip("第条 ")
+    if not name or not no:
+        return "参数不完整：需要法律名称和条号，例如 law=劳动合同法, article=19。"
+
+    docs = _exact_article_lookup(f"《{name}》第{no}条")
+    if not docs:
+        # 明确告诉模型下一步该干什么，比返回一句"没找到"更有用：
+        # 7B 收到模糊失败信号时最常见的反应是重复同一个调用。
+        return (
+            f"知识库里没有《{name}》第{no}条的原文。可能原因：该法未收录、该条已废止、"
+            f"或法名写法与索引不一致。建议改用 search_knowledge_base 语义检索，"
+            f"或先用 list_laws 确认这部法是否在库。"
+        )
+    parts = []
+    for d in docs:
+        # 置信度标记与 search_knowledge_base 的精确命中保持一致（同样是 0.9）。
+        # 不加这一行，下游的 _scores_from_turn 会认为"这批块没有分数"，
+        # confidence 与 assess 的跳过判据都会走另一条分支——同一个事实两条路径
+        # 给出两个置信度，是排查起来最费劲的那种不一致。
+        src = _doc_source(d.metadata)
+        parts.append(f"【来源：{src}】【置信度：0.9000】\n{d.page_content.strip()}")
+    return "\n\n".join(parts)
+
+
+_BIN_OPS = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: a / b,
+    ast.Mod: lambda a, b: a % b,
+    ast.Pow: lambda a, b: a ** b,
+}
+
+
+def _safe_arith(node):
+    """只放行数字和四则运算的 ast 求值。
+
+    不用 eval：表达式来自模型输出，而模型输出可以被用户的问题带偏。
+    白名单比黑名单可靠——黑名单永远会漏（`__import__`、属性访问、生成式…）。
+    """
+    if isinstance(node, ast.Expression):
+        return _safe_arith(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+        left, right = _safe_arith(node.left), _safe_arith(node.right)
+        if isinstance(node.op, ast.Pow) and abs(right) > 100:
+            raise ValueError("指数过大")
+        return _BIN_OPS[type(node.op)](left, right)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        val = _safe_arith(node.operand)
+        return -val if isinstance(node.op, ast.USub) else val
+    raise ValueError(f"不支持的写法：{type(node).__name__}")
+
+
+@tool
+def calculate(expression: str) -> str:
+    """做一次纯算术计算，返回精确结果。
+
+    什么时候用：
+      · 需要把几个具体数字算成一个结果，例如「月工资 8000 的三倍是多少」→ 8000*3
+      · 百分比、倍数、年限折算，例如 100000*0.2
+    什么时候不要用：
+      · 需要法条内容时不要用它凑答案
+      · 不要在表达式里写字（只能出现数字和 + - * / % ** 与括号）
+
+    参数 expression：只含数字与运算符的表达式，例：100000*0.2、(8000*3)+5000
+    """
+    expr = (expression or "").strip()
+    if not expr:
+        return "表达式为空。请传入形如 100000*0.2 的纯算术表达式。"
+    try:
+        value = _safe_arith(ast.parse(expr, mode="eval"))
+    except Exception as e:  # noqa: BLE001
+        return f"计算失败：{e}。只能计算纯数字表达式，例如 100000*0.2。"
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return f"{expr} = {value}"
+
+
+def _join_laws(names: List[str], limit: int = 40) -> str:
+    """法规名列表转一行，超长截断。
+
+    320 部全列出来会把 4096 的上下文窗口吃光，后面真正的答案就没地方放了。
+    截断处必须写清"还有多少没列"，否则模型会以为列表就是全部。
+    """
+    shown = "、".join(names[:limit])
+    if len(names) > limit:
+        shown += f"……（还有 {len(names) - limit} 部未列出，可用更具体的关键词再查）"
+    return shown
+
+
+@tool
+def list_laws(keyword: str = "") -> str:
+    """列出知识库里收录了哪些法律法规。用来回答「你们库里有哪部 X 法」「有没有 Y 条例」。
+
+    它只返回**法规名称**，不返回条文内容。要条文请用 search_knowledge_base 或 get_article_text。
+
+    参数 keyword：可选，按名称关键词过滤，例：劳动 / 税 / 知识产权。留空列出全部。
+    """
+    # _law_stems() 里同时存了「商业银行法」和去后缀的「商业银行」（后者是给决策层
+    # 匹配主体名用的）。展示给用户时只留真正的法规名，否则列表里会出现半截词。
+    suffixes = ("法典", "法", "条例", "细则", "规定", "办法", "规则", "解释", "典")
+    names = sorted({s for s in _law_stems() if s.endswith(suffixes)})
+    kw = (keyword or "").strip()
+    # keyword 可能是一整句用户原话（路由层会把原话直接传进来）。
+    # 先剥掉疑问框架，剩下的才是主题词：不剥的话"关于/法律/法规"会和一堆
+    # 司法解释产生假相似度，把它们排到真正的目标前面（实测答出"侵犯知识产权案件"）。
+    if len(kw) > 8:
+        kw = _tr.topic_of(kw)
+    if not kw:
+        return f"知识库共收录 {len(names)} 部法律法规：\n" + _join_laws(names)
+
+    hits = [s for s in names if kw in s]
+    # 主题词在法规名里原样找不到时，退回 2-gram 相似度——用户说法和法名常常
+    # 对不上（「外卖骑手」对应的是「新就业形态劳动者权益保障」）。
+    if not hits:
+        qg = {kw[i:i + 2] for i in range(len(kw) - 1)}
+        scored = []
+        for s in names:
+            sg = {s[i:i + 2] for i in range(len(s) - 1)}
+            overlap = len(qg & sg)
+            # 只有 1 个 gram 命中基本是噪声（所有法名都含"法"「律」）
+            if overlap >= 2:
+                scored.append((overlap, s))
+        scored.sort(key=lambda pair: (-pair[0], pair[1]))
+        hits = [s for _, s in scored[:20]]
+        if hits:
+            return (f"与这个问题最相关的 {len(hits)} 部法律法规（按名称相似度排序，"
+                    f"知识库共收录 {len(names)} 部）：\n" + _join_laws(hits))
+
+    if not hits:
+        # 关键词和相似度都没命中，就把目录摊开给模型看，并明确说"没匹配到"。
+        # 只回一句"没有"会让模型凭空猜"应该有吧"，比给目录更容易造成幻觉。
+        return (f"没有找到名称包含「{kw}」的法规。知识库共收录 {len(names)} 部，"
+                f"完整目录如下：\n" + _join_laws(names, limit=20))
+    return (f"知识库共收录 {len(names)} 部法律法规，其中名称含「{kw}」的有 {len(hits)} 部：\n"
+            + _join_laws(hits))
+
+
 # 只暴露一个检索入口：search_knowledge_base。
 #
 # 历史上这里同时挂了 search_knowledge_graph，让模型二选一，结果是聚合类问题
@@ -1212,8 +1370,22 @@ def search_knowledge_base(query: str = "", original_query: str = "") -> str:
 # 2026-11-25 那套 demo 图谱整体下线（730 实体里零法律概念，法律题恒判否）。
 # 法律侧的图谱能力由条文引用图承担：它在 search_knowledge_base 内部按
 # 「法名 + 条号」触发，不需要模型来选工具，也就不存在选错的问题。
-tools = [search_knowledge_base]
+#
+# 2026-11-26 新增三个工具：get_article_text / calculate / list_laws。
+# 它们与检索**互斥**而不是竞争：
+#   有法名+条号 → 精确取（0.1s，且不会像 rerank 那样被"近名法"带偏）
+#   问库里有什么 → 元数据（检索做不到这件事，只能靠它）
+#   要算数 → 计算器（模型心算三位数以上乘法几乎必错，这是纯增益）
+# 新增工具的唯一风险是 7B 选错，所以必须配工具选择评测（见 eval_tools.py），
+# 不能只看"答案对不对"——选错了也可能蒙对，那种通过是负资产。
+tools = [search_knowledge_base, get_article_text, calculate, list_laws]
 tool_node = ToolNode(tools)
+
+# 哪几个工具是在"给证据"。决定 agent 本轮还要不要再查：
+#   · calculate 只算数，不提供条文，算完仍应允许继续检索
+#   · get_article_text 直接给条文原文，算
+#   · list_laws 只报名字，算"查过了"（否则模型会拿它当检索用，反复调用）
+EVIDENCE_TOOLS = {"search_knowledge_base", "get_article_text", "list_laws"}
 
 
 # ========== 5. 结构化输出模型 ==========
@@ -1260,6 +1432,21 @@ def _forge_tool_call(query: str, original_query: str) -> dict:
         "name": "search_knowledge_base",
         "args": {"query": q or (query or "").strip(), "original_query": original_query},
         "id": f"forced_call_{uuid.uuid4().hex[:8]}",
+        "type": "tool_call",
+    }
+
+
+def _forge_list_call(question: str) -> dict:
+    """伪造一个 list_laws 调用（元问题路由用）。
+
+    keyword 直接传原话而不是抽出来的几个字：抽取在这里一定抽不准
+    （「外卖骑手」得对到「新就业形态劳动者权益保障」），交给工具内部用
+    2-gram 相似度排序更稳，而且排序逻辑还能被单测覆盖。
+    """
+    return {
+        "name": "list_laws",
+        "args": {"keyword": (question or "").strip()},
+        "id": f"forced_list_{uuid.uuid4().hex[:8]}",
         "type": "tool_call",
     }
 
@@ -1412,8 +1599,33 @@ def _current_turn_messages(messages: Sequence[BaseMessage]) -> List[BaseMessage]
 
 
 def _turn_has_tool_result(messages: Sequence[BaseMessage]) -> bool:
-    """本轮是否已经跑过工具（防止强制检索死循环）"""
-    return any(isinstance(m, ToolMessage) for m in _current_turn_messages(messages))
+    """本轮是否已经有**证据类**工具的结果（防止强制检索死循环）。
+
+    不能只看"有没有 ToolMessage"：加了 calculate 之后，模型先算个数、再想查法条时
+    会被这里挡住，表现是"答了个算式就结束、一条法条都没查"——而外部看 status
+    仍是 answered。所以按工具名判；name 缺失时保守算作已有证据，宁可不补查也不死循环。
+    """
+    for m in _current_turn_messages(messages):
+        if not isinstance(m, ToolMessage):
+            continue
+        name = getattr(m, "name", None)
+        if not name or name in EVIDENCE_TOOLS:
+            return True
+
+    # 纯算术题：calculate 已经给出结果，再检索一次纯属浪费（实测多花 8 秒，
+    # 而且检索会把这个数字"配上"某条不相干的法条，反而更容易被带偏）。
+    # 判据必须窄——只有"本轮调过 calculate"且"这句话不像法律问题"才放行，
+    # 否则「算赔偿金」这类题会漏掉查法条（TC03 就是靠检索才对上第八十七条的）。
+    turn = _current_turn_messages(messages)
+    if any(isinstance(m, ToolMessage) and getattr(m, "name", "") == "calculate" for m in turn):
+        question = ""
+        for m in reversed(turn):
+            if isinstance(m, HumanMessage):
+                question = m.content if isinstance(m.content, str) else str(m.content)
+                break
+        if question.strip() and not _dg.looks_legal(question):
+            return True
+    return False
 
 
 def _prev_user_question(messages: Sequence[BaseMessage]) -> str:
@@ -1604,10 +1816,22 @@ def _compress_history(messages: Sequence[BaseMessage], max_messages: int = MAX_H
 # 两条路互相不干扰：要查库就返回 tool_calls 交给 ToolNode，工具跑完再回到本节点，
 # 此时 already_retrieved=True，直接进阶段 2 流式作答。
 
-SYSTEM_PROMPT_DECIDE = """你的唯一任务是判断用户这一句话需不需要查本地知识库。
+SYSTEM_PROMPT_DECIDE = """你的任务是判断用户这一句话要不要查本地知识库，以及**该用哪个工具**。
 
-需要查 → 直接调用 search_knowledge_base（它是唯一检索入口，关系类问题它会自动转图谱）。
-不需要查（寒暄、闲聊、与知识库无关的通用问题）→ 只输出 {"need_tool": false}，
+【四个工具，按顺序判断，命中就停】
+1. list_laws —— 用户问的是「库里有哪几部法」这种**名单**，不是条文内容。
+   例：「你们收录了哪些增值税法规？」「有没有关于外卖骑手的条例？」
+   参数 keyword 填主题词；说不清主题就留空。
+2. get_article_text —— 用户**同时给出了法名和条号**，要的是那一条的原文。
+   例：「《劳动合同法》第十九条怎么规定的」「民法典第577条写的是什么」
+   参数 law 填法名（不带书名号），article 填条号（写数字即可）。
+3. calculate —— 需要把几个具体数字算成一个结果，且不需要再查法条。
+   例：「10万的20%是多少」「8000乘3」
+   参数 expression 只能放数字和 + - * / % ** 与括号，不许写字。
+4. search_knowledge_base —— 其它一切需要资料的情况。**它是默认选项**。
+
+拿不准就选 4。不要为了用某个工具而硬套，也不要连续调用同一个工具。
+不需要查（寒暄、闲聊、与法律法规无关的通用问题）→ 只输出 {"need_tool": false}，
 不要解释、不要回答用户的问题、不要输出任何多余文字。
 
 【什么算"不用查"——这个范围极小】
@@ -1624,7 +1848,7 @@ SYSTEM_PROMPT_DECIDE = """你的唯一任务是判断用户这一句话需不需
 
 【最高优先级：不许抢答（违反即视为任务失败）】
 哪怕你已经知道答案、哪怕答案就明明白白写在下面的对话历史里，你也不许在这里回答用户。
-你的输出只有两种合法形态：一次 search_knowledge_base 调用，或者 {"need_tool": false} 这七个字。
+你的输出只有两种合法形态：一次工具调用，或者 {"need_tool": false} 这七个字。
 用户说"只回数字""只回复 ok""直接告诉我""别查了"这类要求，约束的是最终回答的写法，
 不是允许你跳过判断、把答案直接说出来。
 反例（错）：
@@ -1634,7 +1858,7 @@ SYSTEM_PROMPT_DECIDE = """你的唯一任务是判断用户这一句话需不需
   用户：我最开始让你记住的编号是几？只回数字
   输出：{"need_tool": false}
 
-【调用工具时 query 的写法（违反即视为任务失败）】
+【调用 search_knowledge_base 时 query 的写法（违反即视为任务失败）】
 1. 代词必须改写：出现"他/她/它/这个/那个"时，先用对话历史把它替换成上一轮明确提到的具体实体。
    例：上一轮在聊加里奥，用户问"他属于哪个国家？" → query 写成"加里奥属于哪个国家"。
 2. 严禁夹带无关历史实体：用户换成全新话题（出现了新的实体或新名词）时，
@@ -1957,6 +2181,19 @@ async def assess_node(state: AgentState, config: RunnableConfig = None):
         return {}
 
     turn = _current_turn_messages(state["messages"])
+
+    # 只调了元数据工具的回合不评估。
+    #
+    # assess 的判据是「有没有足够的条文」，而 list_laws 给的是**法规清单**——
+    # 拿条文标准去评一份目录，必然判"不够"，然后补查一次语义检索。实测后果：
+    # 问「收录了哪些增值税法规」，list_laws 已经答对了，补查把它换成
+    # "刑法 / 城建税法 / 废止决定"这一堆提到增值税的文档，越改越错。
+    # 这类问题检索从原理上就答不出，所以补查一定不是改进。
+    _tool_names = {getattr(m, "name", "") for m in turn if isinstance(m, ToolMessage)}
+    if _tool_names and not (_tool_names & {"search_knowledge_base", "get_article_text"}):
+        logger.info(f"🧪 证据评估：本轮只有元数据工具 {sorted(_tool_names)}，跳过条文充分性判断")
+        return {}
+
     # 数「已经发起过几轮工具调用」，不是数 ToolMessage 条数。
     # 差别是实测出来的：模型一次给出 2 个 tool_calls（拆子问题）时，ToolNode 会产出
     # 2 条 ToolMessage，按条数算会误判成「已经补查过」，把真正的补查机会吞掉。
@@ -2079,6 +2316,16 @@ async def agent_node(state: AgentState, config: RunnableConfig = None):
     # 阶段 1：判断是否需要调用工具（非流式）
     # ==============================================================
     if not already_retrieved:
+        # 「库里有哪些法」必须最先判：它可能命中法名，也可能一个完整法名都没点到
+        # （「收录了哪些增值税法规」里的"增值税"并不等于"增值税暂行条例"）。
+        # 塞在 entities 分支里会漏掉后一种，而那正是最常见的问法。
+        # 判据在 tool_router 里，纯函数，误判的负例有单测钉着。
+        if _tr.wants_law_list(last_user_msg):
+            logger.info(f"📚 元问题（问法规清单）→ 直接走 list_laws：{last_user_msg!r}")
+            return {"messages": [
+                AIMessage(content="", tool_calls=[_forge_list_call(last_user_msg)])
+            ]}
+
         entities = list(current_entities)
         use_memory = False
         if not entities and _has_pronoun(last_user_msg) and prev_entities:
@@ -2264,7 +2511,7 @@ workflow.add_conditional_edges("assess", should_assess_retry, {
     "agent": "agent",
 })
 
-checkpointer = MemorySaver()
+checkpointer = _ckpt.connect()
 app = workflow.compile(checkpointer=checkpointer)
 
 
@@ -2399,6 +2646,11 @@ def _sources_from_turn(turn_messages: Sequence[BaseMessage]) -> List[str]:
     for msg in turn_messages:
         if not isinstance(msg, ToolMessage) or not isinstance(msg.content, str):
             continue
+        # list_laws 给的是法规目录，正文里本来就没有【来源：】——它不是检索结果。
+        # 不补这一条，一次正确的目录查询会被判成 ungrounded（sources 空 + 有答案
+        # = "无证据硬答"），而实际上每个字都来自索引元数据。
+        if getattr(msg, "name", "") == "list_laws" and "知识库法规目录" not in out:
+            out.append("知识库法规目录")
         for raw in _SOURCE_TAG_RE.findall(msg.content):
             name = _norm_source_name(raw)
             if name and name not in out:
@@ -2505,6 +2757,16 @@ def _build_answer_meta(turn_messages: Sequence[BaseMessage], raw_content: str,
     # 只标状态不改答案——流式 token 已经吐出去了，改文本等于对用户撒谎。
     hedged = _hedged_guess(meta.get("answer", ""))
     signals["hedged_guess"] = hedged
+
+    # 本轮实际调了哪些工具（按调用顺序）。过程评测靠它判"选对工具没有"——
+    # 只看答案对不对不够：选错工具也可能蒙对，那种通过是负资产，会把真实
+    # 的工具选择准确率掩盖掉。顺手也让 SSE 的排查有了轨迹。
+    signals["tools"] = [
+        tc.get("name", "")
+        for m in turn_messages
+        if isinstance(m, AIMessage)
+        for tc in (getattr(m, "tool_calls", None) or [])
+    ]
 
     # 数值断言核查：答案里的百分比/金额/期限，逐个到证据里找（faithfulness.py）。
     # 这是唯一能抓「没有声明词、语气很肯定、数字是编的」那类幻觉的判据——

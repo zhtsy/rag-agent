@@ -103,6 +103,12 @@ def require_database_url() -> str:
     return DATABASE_URL
 
 
+# ========== Redis（LangGraph 检查点） ==========
+# 只用来存图状态，丢了不影响问答（会退回 MySQL 记忆），所以给默认值方便本地直接跑。
+# 这与口令类配置不同：这里没有秘密，写死一个 localhost 不会造成泄露。
+REDIS_URL = _env("REDIS_URL", "redis://127.0.0.1:6379/0")
+
+
 # ========== 模型 ==========
 OLLAMA_BASE_URL = _env("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
 # DeepSeek 的 key 由 langchain_deepseek 直接读环境变量，这里只做存在性检查
@@ -143,6 +149,7 @@ def describe() -> dict:
         "database_url_set": bool(DATABASE_URL),
         "database_host": (DATABASE_URL.split("@")[-1].split("/")[0]
                           if DATABASE_URL and "@" in DATABASE_URL else "unknown"),
+        "redis_url_set": bool(REDIS_URL),
         "ollama": OLLAMA_BASE_URL,
         "deepseek_key_set": bool(DEEPSEEK_API_KEY),
         "min_relevant": MIN_RELEVANT,

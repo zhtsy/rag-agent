@@ -1,0 +1,97 @@
+[
+  {
+    "id": "TL01",
+    "cat": "元数据",
+    "question": "你们知识库里收录了哪些关于增值税的法律法规？",
+    "expected": ["list_laws"],
+    "forbidden": ["search_knowledge_base"],
+    "max_steps": 1,
+    "note": "问名单不问条文，检索从原理上答不对"
+  },
+  {
+    "id": "TL02",
+    "cat": "元数据",
+    "question": "有没有关于外卖骑手的条例？",
+    "expected": ["list_laws"],
+    "max_steps": 1
+  },
+  {
+    "id": "TL03",
+    "cat": "元数据",
+    "question": "给我一份知识产权方面的法规目录",
+    "expected": ["list_laws"],
+    "max_steps": 1
+  },
+  {
+    "id": "TC01",
+    "cat": "计算",
+    "question": "100000的20%是多少？",
+    "expected": ["calculate"],
+    "forbidden": ["search_knowledge_base"],
+    "max_steps": 1,
+    "note": "纯算术，不需要查库，查了就是浪费一次 8 秒"
+  },
+  {
+    "id": "TC02",
+    "cat": "计算",
+    "question": "8000乘以3等于多少",
+    "expected": ["calculate"],
+    "forbidden": ["search_knowledge_base"],
+    "max_steps": 1
+  },
+  {
+    "id": "TC03",
+    "cat": "计算",
+    "question": "月工资8000元，公司违法解除劳动合同，按经济补偿标准的二倍支付赔偿金，金额是多少？",
+    "expected": ["calculate"],
+    "alt": ["search_knowledge_base"],
+    "max_steps": 3,
+    "note": "可以先查法条再算；允许两种顺序，但必须有计算"
+  },
+  {
+    "id": "TA01",
+    "cat": "精确条号",
+    "question": "《劳动合同法》第十九条是怎么规定的？",
+    "expected": ["get_article_text"],
+    "alt": ["search_knowledge_base"],
+    "max_steps": 2,
+    "note": "法名+条号；当前 1.1 强制注入检索，两种都算对，但要能看出走的是哪条"
+  },
+  {
+    "id": "TS01",
+    "cat": "常规检索",
+    "question": "试用期最长可以多久？",
+    "expected": ["search_knowledge_base"],
+    "forbidden": ["list_laws", "calculate"],
+    "max_steps": 2
+  },
+  {
+    "id": "TS02",
+    "cat": "常规检索",
+    "question": "民法典关于违约金过高是怎么规定的",
+    "expected": ["search_knowledge_base"],
+    "max_steps": 3
+  },
+  {
+    "id": "TS03",
+    "cat": "常规检索",
+    "question": "公司不给加班费怎么办",
+    "expected": ["search_knowledge_base"],
+    "max_steps": 3
+  },
+  {
+    "id": "TN01",
+    "cat": "不查",
+    "question": "你好",
+    "expected": [],
+    "max_steps": 0,
+    "note": "寒暄不该触发任何工具"
+  },
+  {
+    "id": "TN02",
+    "cat": "不查",
+    "question": "谢谢",
+    "expected": [],
+    "max_steps": 0
+  }
+]
