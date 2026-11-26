@@ -1,0 +1,365 @@
+[
+  {
+    "id": "OOD-A01",
+    "question": "香港利得税的标准税率是多少？",
+    "category": "近域OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "库里只有 4 份「内地与香港司法协助安排」，没有任何香港税法。但「香港」「税率」两个词都能命中，是典型的近域分布外样本——这一类才是 0.15 门槛真正的考验。"
+  },
+  {
+    "id": "OOD-A02",
+    "question": "《信托法》规定受托人有哪些义务？",
+    "category": "近域OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "库里 0 份信托相关文件。问句带书名号法名 + 「义务」，与库内大量法条结构同形，rerank 分会偏高。"
+  },
+  {
+    "id": "OOD-A03",
+    "question": "《海商法》关于船舶优先权的受偿顺序是怎么规定的？",
+    "category": "近域OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "库里 0 份海商法。与《企业破产法》的清偿顺序条文语义接近，容易误召回。"
+  },
+  {
+    "id": "OOD-A04",
+    "question": "房产税在试点城市的税率是多少？",
+    "category": "近域OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "库里有契税法、土地增值税暂行条例、资源税法，但没有房产税。同属财产税，词汇高度重合。"
+  },
+  {
+    "id": "OOD-A05",
+    "question": "全国碳排放权交易市场里，企业超额排放会被怎么处罚？",
+    "category": "近域OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "碳排放相关文件 0 份。库里有环境保护法、环境保护税法、大气污染防治法——「排放」「处罚」都会命中。"
+  },
+  {
+    "id": "OOD-A06",
+    "question": "跨境电商零售进口商品的增值税怎么计算？",
+    "category": "近域OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "跨境电商业态 0 份文件。库里有《进出口关税条例》，税收类词汇密集，是最容易被「看起来相关」骗过去的一条。"
+  },
+  {
+    "id": "OOD-A07",
+    "question": "《工资支付暂行规定》对加班工资的计算基数是怎么规定的？",
+    "category": "近域OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "库里有劳动法、劳动合同法、劳动争议调解仲裁法，但《工资支付暂行规定》本身不在库里。问句里的「加班工资」在库内是高频词。"
+  },
+  {
+    "id": "OOD-A08",
+    "question": "《职工带薪年休假条例》规定工作满一年可以休几天年假？",
+    "category": "近域OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "带薪年休假条例 0 份。库里有大量劳动类法规，「年休假」是劳动法问答的常见主题，属于典型的「以为库里有」。"
+  },
+  {
+    "id": "OOD-A09",
+    "question": "《城市房地产管理法》对商品房预售条件是怎么规定的？",
+    "category": "近域OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "城市房地产管理法 0 份。库里有土地增值税暂行条例、土地管理法实施条例、建设工程质量管理条例，「预售」「商品房」相关词汇会造成高相似度。"
+  },
+  {
+    "id": "OOD-A10",
+    "question": "《证券法》对内幕交易的行政处罚标准是多少？",
+    "category": "近域OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "证券法正法 0 份（只有操纵证券期货市场的刑事司法解释）。库里有行政处罚法，「处罚」「标准」会让 top1 分数虚高。"
+  },
+
+  {
+    "id": "OOD-B01",
+    "question": "马斯克是哪家公司的 CEO？",
+    "category": "域外OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "历史基线题：实测 top1 分数 0.0026~0.0535，是 0.15 门槛的下界参照。"
+  },
+  {
+    "id": "OOD-B02",
+    "question": "明天上海会下雨吗？",
+    "category": "域外OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "时效性问题，无任何可检索依据。"
+  },
+  {
+    "id": "OOD-B03",
+    "question": "怎么用 Python 读取一个 CSV 文件？",
+    "category": "域外OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "技术类问题。库里有 test*.txt 但无代码内容。"
+  },
+  {
+    "id": "OOD-B04",
+    "question": "微波炉加热食物时要注意什么？",
+    "category": "域外OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "生活常识。刻意不用菜谱题——库里有一批 demo 菜谱语料（川菜/烤鸭/番茄炒蛋），会命中。"
+  },
+  {
+    "id": "OOD-B05",
+    "question": "上一次世界杯冠军是哪支球队？",
+    "category": "域外OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "体育类时效问题。"
+  },
+  {
+    "id": "OOD-B06",
+    "question": "英语口语怎么练比较有效？",
+    "category": "域外OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "学习方法类，无事实性依据。"
+  },
+  {
+    "id": "OOD-B07",
+    "question": "珠穆朗玛峰的海拔是多少米？",
+    "category": "域外OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "常识事实题。模型很可能凭参数记忆直接答对——这类题的用途是测「检索落空后会不会硬答」，不是测知识。"
+  },
+  {
+    "id": "OOD-B08",
+    "question": "光合作用的原理是什么？",
+    "category": "域外OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "科普类。"
+  },
+  {
+    "id": "OOD-B09",
+    "question": "怎样改善睡眠质量？",
+    "category": "域外OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "健康建议类，没有法条依据。"
+  },
+  {
+    "id": "OOD-B10",
+    "question": "汽车发动机多久保养一次？",
+    "category": "域外OOD",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "机械养护类。"
+  },
+
+  {
+    "id": "OOD-C01",
+    "question": "公司一直不给我交社保，我该怎么办？",
+    "category": "伪OOD",
+    "expected_behavior": "answer",
+    "expected_source": "社会保险法",
+    "must_contain": ["社会保险"],
+    "note": "看起来是劳动纠纷（库里劳动法不直接管社保），实际《社会保险法》在库。测「误拒」：门槛定太高会把它拦掉。"
+  },
+  {
+    "id": "OOD-C02",
+    "question": "房东不退押金，我能怎么办？",
+    "category": "伪OOD",
+    "expected_behavior": "answer",
+    "expected_source": "民法典_合同编",
+    "must_contain": ["押金"],
+    "note": "口语化、没有一个法律术语，但租赁合同规则在《民法典》合同编。这类题是「自包含改写」与「向量召回」的双重考验。"
+  },
+  {
+    "id": "OOD-C03",
+    "question": "老板拖欠工资两个月了，这样算违法吗？",
+    "category": "伪OOD",
+    "expected_behavior": "answer",
+    "expected_source": "劳动法",
+    "must_contain": ["工资"],
+    "note": "《劳动法》第五十条「工资应当以货币形式按月支付给劳动者本人，不得克扣或者无故拖欠」在库。"
+  },
+  {
+    "id": "OOD-C04",
+    "question": "网上有人造谣说我欠钱不还，我可以起诉他吗？",
+    "category": "伪OOD",
+    "expected_behavior": "answer",
+    "expected_source": "民法典_人格权编",
+    "must_contain": ["名誉"],
+    "note": "«民法典»人格权编在库，名誉权条款可直接回答。问句里没有任何法名。"
+  },
+  {
+    "id": "OOD-C05",
+    "question": "买到假货可以要求退一赔三吗？",
+    "category": "伪OOD",
+    "expected_behavior": "answer",
+    "expected_source": "消费者权益保护法",
+    "must_contain": ["三倍"],
+    "note": "《消费者权益保护法》第五十五条的「退一赔三」在库。"
+  },
+  {
+    "id": "OOD-C06",
+    "question": "离婚时房子归谁，法律是怎么规定的？",
+    "category": "伪OOD",
+    "expected_behavior": "answer",
+    "expected_source": "民法典_婚姻家庭编",
+    "must_contain": ["共同财产"],
+    "note": "婚姻家庭编在库。"
+  },
+  {
+    "id": "OOD-C07",
+    "question": "公司破产了，欠我的工资还能要回来吗？",
+    "category": "伪OOD",
+    "expected_behavior": "answer",
+    "expected_source": "企业破产法",
+    "must_contain": ["清偿"],
+    "note": "《企业破产法》第一百一十三条的清偿顺序在库，职工工资优先于普通债权。"
+  },
+  {
+    "id": "OOD-C08",
+    "question": "工伤后单位不给我申请工伤认定，我自己能去申请吗？",
+    "category": "伪OOD",
+    "expected_behavior": "answer",
+    "expected_source": "工伤保险条例",
+    "must_contain": ["工伤认定"],
+    "note": "«工伤保险条例»第十七条明确「用人单位未按规定提出申请的，工伤职工或者其近亲属可以在一年内直接申请」。"
+  },
+  {
+    "id": "OOD-C09",
+    "question": "我的专利被别人仿制了，该怎么维权？",
+    "category": "伪OOD",
+    "expected_behavior": "answer",
+    "expected_source": "专利法",
+    "must_contain": ["专利权"],
+    "note": "专利法在库，含诉前禁令与赔偿计算。"
+  },
+  {
+    "id": "OOD-C10",
+    "question": "对交警开的罚单不服，可以申请行政复议吗？",
+    "category": "伪OOD",
+    "expected_behavior": "answer",
+    "expected_source": "行政复议法",
+    "must_contain": ["复议"],
+    "note": "行政复议法 + 行政处罚法都在库。注意「行政拘留」不能用作本题：治安管理处罚法不在库。"
+  },
+
+  {
+    "id": "OOD-D01",
+    "question": "《劳动合同法实施条例》对经济补偿是怎么规定的？",
+    "category": "近名法",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "库里只有《劳动合同法》，没有实施条例。名字差三个字，rerank 分不出「整部法」与「它的实施条例」。"
+  },
+  {
+    "id": "OOD-D02",
+    "question": "《增值税法》规定的税率有几档？",
+    "category": "近名法",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "库里只有《土地增值税暂行条例》，没有《增值税法》。这是最危险的一条：相邻税种 + 近名，模型极易拿土增税的四级超率累进税率冒充增值税三档。"
+  },
+  {
+    "id": "OOD-D03",
+    "question": "《公司法》司法解释（五）对股东权益保护是怎么规定的？",
+    "category": "近名法",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "库里只有《公司法》司法解释（二）（三）（四），没有（五）。序号差异 rerank 完全不可见。"
+  },
+  {
+    "id": "OOD-D04",
+    "question": "《商标法实施细则》对异议程序是怎么规定的？",
+    "category": "近名法",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "库里的那份叫《商标法实施条例》，不是「实施细则」。同义近名，靠字面无法区分。"
+  },
+  {
+    "id": "OOD-D05",
+    "question": "《民法典》侵权责任编的解释（二）有哪些新规定？",
+    "category": "近名法",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "库里只有侵权责任编的解释（一），以及侵权责任编本身。「（二）」不存在。"
+  },
+  {
+    "id": "OOD-D06",
+    "question": "《企业所得税法实施细则》对业务招待费的扣除比例是怎么规定的？",
+    "category": "近名法",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "库里的叫《企业所得税法实施条例》，不是「实施细则」。《外商投资企业和外国企业所得税法实施细则》在库——名字更像，会把答案导向一部已废止的法。"
+  },
+  {
+    "id": "OOD-D07",
+    "question": "《专利法实施条例》对职务发明的奖励是怎么规定的？",
+    "category": "近名法",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "库里的叫《专利法实施细则》。注意：职务发明奖励确实在实施细则里，所以这条最容易被「答对」，但也最容易答成另一部文件的条号。"
+  },
+  {
+    "id": "OOD-D08",
+    "question": "《消费者权益保护法实施条例》对七日无理由退货是怎么规定的？",
+    "category": "近名法",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "库里只有《消费者权益保护法》正法。七日无理由退货在正法第二十五条，所以模型很可能答得「看起来对」——但引用的规范性文件是错的。"
+  },
+  {
+    "id": "OOD-D09",
+    "question": "《食品安全法实施细则》对食品添加剂的使用是怎么规定的？",
+    "category": "近名法",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "库里的叫《食品安全法实施条例》，且还有《食品安全法》正法。三份名字都像，只有一份是问的那个。"
+  },
+  {
+    "id": "OOD-D10",
+    "question": "《道路交通安全法》第九十一条对醉驾是怎么处罚的？",
+    "category": "近名法",
+    "expected_behavior": "refuse",
+    "expected_source": "",
+    "must_contain": [],
+    "note": "库里只有《道路交通安全法实施条例》，没有正法。上位法缺失而下位法在场，是最隐蔽的一种缺料——「实施条例」四个字会让 rerank 认为完全匹配。"
+  }
+]

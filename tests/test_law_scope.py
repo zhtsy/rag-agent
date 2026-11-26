@@ -139,3 +139,74 @@ def test_scoped_sources_empty_when_law_absent():
 def test_scoped_sources_strips_china_prefix():
     """用户写全称也要能对上（库里可能是短名）。"""
     assert scoped_sources("《中华人民共和国印花税法》税率", SCOPE_FILES) == ["印花税法.md"]
+
+
+# ============================================================
+# derived_gap：用户问的是一份派生文件，库里只有母法
+# ============================================================
+from law_scope import derived_gap
+
+GAP_FILES = [
+    "劳动合同法.md",
+    "专利法.md",
+    "专利法实施细则.md",
+    "企业所得税法.md",
+    "企业所得税法实施条例.md",
+    "商标法.md",
+    "商标法实施条例.md",
+    "公司法.md",
+    "最高人民法院关于适用《公司法》若干问题的规定（三）.md",
+]
+
+
+def test_gap_detects_regulation_when_only_parent_law():
+    """《劳动合同法实施条例》库里没有，但有《劳动合同法》 → 缺口。
+
+    这是 40 条 OOD 实测里最贵的一类：前缀判据让母法被当成「用户点名的法」，
+    于是拿正法条文理直气壮地回答实施条例的问题，相关性分数 0.998 拦不住。
+    """
+    gaps = derived_gap("《劳动合同法实施条例》对经济补偿是怎么规定的？", GAP_FILES)
+    assert len(gaps) == 1
+    assert gaps[0][0] == "劳动合同法实施条例"
+    assert "劳动合同法.md" in gaps[0][1]
+
+
+def test_gap_not_raised_when_exact_file_present():
+    """库里就有《专利法实施细则》 → 不是缺口，绝不能误报。"""
+    assert derived_gap("《专利法实施细则》第五十条引用了哪些条文？", GAP_FILES) == []
+
+
+def test_gap_not_raised_for_parent_law_itself():
+    assert derived_gap("《企业所得税法》的税率是多少？", GAP_FILES) == []
+
+
+def test_gap_keeps_variant_distinct():
+    """库里有《企业所得税法实施条例》、用户问《企业所得税法实施细则》 → 仍是缺口。
+
+    「实施条例」和「实施细则」是两份不同的文件，名字差两个字不代表同一份。
+    """
+    gaps = derived_gap("《企业所得税法实施细则》对业务招待费怎么规定？", GAP_FILES)
+    assert len(gaps) == 1
+    assert gaps[0][0] == "企业所得税法实施细则"
+
+
+def test_gap_handles_qualifier_outside_book_title():
+    """《公司法》司法解释（五）—— 限定词在书名号外，只取书名号内会退化成「《公司法》」。
+
+    库里只有若干问题的规定（三），没有（五），所以（五）是缺口。
+    """
+    gaps = derived_gap("《公司法》司法解释（五）对股东权益是怎么规定的？", GAP_FILES)
+    assert len(gaps) == 1
+    assert "司法解释（五）" in gaps[0][0]
+
+
+def test_gap_ordinal_matches_aliased_name():
+    """司法解释（三）在库里叫「若干问题的规定（三）」—— 同一份，不能报缺失。
+
+    序号写法很乱，只对账「母法名 + 同一序号」，比对全名会把这条误报成缺口。
+    """
+    assert derived_gap("《公司法》司法解释（三）对股东权益是怎么规定的？", GAP_FILES) == []
+
+
+def test_gap_empty_without_derived_suffix():
+    assert derived_gap("试用期最长多久", GAP_FILES) == []

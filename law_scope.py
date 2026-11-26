@@ -88,6 +88,115 @@ def missing_laws(query: str, source_files: Iterable[str]) -> List[str]:
     return missing if len(missing) == len(names) else []
 
 
+# 用户可能点名的「派生文件」后缀。它们不是独立的法，但有独立文号与检索价值：
+# 「劳动合同法实施条例」和「劳动合同法」是两份不同的规范性文件，条文也不一样。
+_DERIVED_SUFFIXES = (
+    "实施条例", "实施细则", "实施办法", "实施规定", "施行细则",
+    "司法解释", "指导意见", "若干规定", "暂行规定", "暂行办法",
+)
+
+# 书名号外面跟着限定词的情况：「《公司法》司法解释（五）」「《民法典》侵权责任编的解释（二）」。
+# 光看 `mentioned_laws`（只取书名号内）会把它当成"《公司法》"，于是缺口判不出来 ——
+# 这是实测里最贵的一条：「解释（五）」库里没有，系统直接编出了（五）的内容。
+_TAIL_QUALIFIER = re.compile(
+    r"《([^》]{2,40})》\s*("
+    r"司法解释\s*[（(][^）)]{1,8}[）)]"
+    r"|[^，。？；、\s]{0,10}(?:实施条例|实施细则|实施办法|施行细则)"
+    r")"
+)
+
+# 尾部的序号：司法解释（五）、解释(二)。判后缀之前要先剥掉，否则
+# 「公司法司法解释（五）」对不上「司法解释」这个后缀。
+_ORDINAL_TAIL = re.compile(r"[（(][一二三四五六七八九十百0-9]+[）)]$")
+
+
+def _derived_names(query: str) -> List[str]:
+    """问句里点名的派生文件名（含书名号外限定词），去掉重复。"""
+    out: List[str] = []
+    for m in _TAIL_QUALIFIER.finditer(query or ""):
+        out.append((m.group(1) + m.group(2)).replace(" ", ""))
+    for name in mentioned_laws(query):
+        if any(name.endswith(s) for s in _DERIVED_SUFFIXES):
+            out.append(name)
+    return list(dict.fromkeys(out))
+
+
+def derived_gap(query: str, source_files: Iterable[str]):
+    """用户点名的是一份**派生文件**，而库里只有它的母法。
+
+    返回 [(用户写的名字, 库里那份母法的文件名)]，空列表表示没有这种情况。
+
+    为什么必须单独判（2026-11-26，40 条 OOD 实测暴露）
+    ────────────────────────────────────────────────
+    `scoped_sources` 用了双向前缀，注释里写明是**故意**的：
+    「用户写《企业所得税法》时，企业所得税法实施条例也要纳入」——方向对。
+
+    但反过来没人管：用户写《劳动合同法实施条例》时，前缀判据同样成立
+    （`劳动合同法实施条例`.startswith(`劳动合同法`)），于是那部正法被当成
+    「用户点名的法」，`missing_laws` 判「库里有」，检索照常进行，
+    最后拿正法的条文理直气壮地回答实施条例的问题。
+
+    实测后果：10 条近名法题里 9 条走了这条路，top1 分数 0.86~0.9998，
+    其中「《公司法》司法解释（五）」直接编出了（五）的内容（库里只有二三四）。
+    这类错误**相关性门槛完全无能为力**——它检索得又准又稳，只是答的不是那份文件。
+
+    所以这里只做一件事：把「库里缺这份派生文件、但有母法」识别出来，
+    交给上层在答案里声明。**不拒答**：母法的条文对用户仍然有用，
+    直接拒掉等于因为「没有细则」就不告诉人家「法是怎么规定的」。
+    """
+    names = _derived_names(query)
+    if not names:
+        return []
+    pairs = []
+    for f in source_files or ():
+        if not f:
+            continue
+        stem = law_stem(f)
+        if stem:
+            pairs.append((f, stem))
+    if not pairs:
+        return []
+
+    gaps = []
+    for name in names:
+        stem = law_stem(name)
+        if not stem:
+            continue
+        core = _ORDINAL_TAIL.sub("", stem)
+        suffix = next((s for s in _DERIVED_SUFFIXES if core.endswith(s)), None)
+        if not suffix:
+            continue
+        parent = core[: -len(suffix)]
+        if not parent:
+            continue
+
+        # 库里到底有没有这份派生文件？分两种情况，不能混用同一条判据：
+        #   · 带序号的（司法解释（三））→ 序号的写法很乱：用户写「司法解释（三）」，
+        #     库里叫「若干问题的规定（三）」。所以只对账「母法名 + 同一序号」，
+        #     否则《公司法》司法解释（三）会被误报成缺失（库里确实有）。
+        #   · 不带序号的（实施条例 / 实施细则）→ 必须**完整名字**对得上。
+        #     不能只看母法在不在——母法在恰恰是缺口的定义，用它会全部漏报。
+        ordinal_m = _ORDINAL_TAIL.search(stem)
+        ordinal = ordinal_m.group(0) if ordinal_m else None
+        if ordinal:
+            exists = any(
+                parent in s and _ORDINAL_TAIL.search(s)
+                and _ORDINAL_TAIL.search(s).group(0) == ordinal
+                for _, s in pairs
+            )
+        else:
+            exists = any(s == core for _, s in pairs)
+        if exists:
+            continue
+
+        for f, s in pairs:
+            # 母法必须精确相等或用户写法更细（合同编 / 物权编）
+            if s == parent or s.startswith(parent):
+                gaps.append((name, f))
+                break
+    return gaps
+
+
 def scoped_sources(query: str, source_files: Iterable[str]) -> List[str]:
     """问句点名了库里**确实有**的法 → 返回这几部法的来源文件，用于收敛召回范围。
 

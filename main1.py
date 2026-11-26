@@ -703,6 +703,17 @@ async def chat_stream_endpoint(request: ChatRequest, http_request: Request):
                     # ★ 分阶段耗时（毫秒）：前端可以展示"检索 0.5s / 生成 0.6s"，
                     #   离线评测也能据此算 P95——不用再单独维护一套埋点。
                     "timings": trace.snapshot(),
+                    # ★ 置信度的构成（top_score / n_scores / abstained / number_check /
+                    #   unsupported_numbers / faithfulness）+ 检索层最高原始分。
+                    #   为什么必须下发分数：拒答时 confidence 是 None、sources 与 contexts
+                    #   都被清空，外部只看到"知识库没有"，看不到它离门槛有多近。而标定
+                    #   RAG_MIN_RELEVANT 要的恰恰是这个数——只统计"答出来的题"全是正例，
+                    #   画不出分界线（2026-11-26 实测 40 条 OOD 时，30 条拒答题的分数全丢）。
+                    #   top_score 与 retrieval_top1 在正常题上相等；落空时只有后者有值。
+                    "signals": {
+                        **meta.get("signals", {}),
+                        "retrieval_top1": trace.notes.get("retrieval_top1"),
+                    },
                 })
                 await asyncio.sleep(0.01)
         except Exception as e:  # noqa: BLE001

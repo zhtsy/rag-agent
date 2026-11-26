@@ -54,6 +54,11 @@ from confidence import (
     hedged_guess,
     looks_like_abstention,
 )
+# 忠实度：数值断言比对（确定性）+ 三值模型判定（见 faithfulness.py 顶部说明）。
+# 纯逻辑、零依赖，所以能进快 CI；这里只负责调模型与写 signals。
+import faithfulness as _fa
+# 多轮话题判定（见 topic_guard.py）：决定这一轮要不要拼摘要、能不能沿用上轮实体。
+import topic_guard as _tg
 # 可观测性：请求级 request_id + 分阶段耗时（见 obs.py 顶部说明）
 import obs as _obs
 # 选块策略：窗口/门槛/加成/top-k 与"是否检索落空"的判定全在这里，
@@ -172,14 +177,15 @@ KB_INFO = {"dir": os.path.basename(_CHROMA_DIR.rstrip(os.sep)),
            "entity_meta": ENTITY_FILTER_SUPPORTED,
            "embed": _EMBED_CHECK["current"],
            "embed_status": _EMBED_CHECK["status"],
-           # 0 = 不截断（重排窗口 = 本次实际候选数）。
+           # 实际生效的重排窗口：候选池只精排前 N 块（2026-11-25 恢复截断）。
            #
-           # 这里原来上报的是 `rerank_window(_KB_CHUNKS, ...)` 算出来的一个数
-           # （31,856 块时是 24）。但候选数由 k 决定、**与索引规模无关** ——
-           # 同一个库，一次查询永远只有 BM25 的 10 + 向量的 10 个候选，
-           # 那个 24 从来没生效过。上报它只会让人以为"窗口在起保护作用"。
-           # 详见 retrieval_policy.rerank_budget 的说明。
-           "rerank_window": 0}
+           # 上一版这里写死 0，注释是"0 = 不截断"—— 那是全量精排时代的说法。
+           # 现在窗口有真实值（默认 12，`.env` 可覆盖），继续上报 0 会让
+           # /health 与日志互相矛盾：日志说"截断 18 → 12"，health 说没截断。
+           # 这里直接问 rerank_budget 要答案，不另写一份解析逻辑 —— 两处口径
+           # 不一致是这个仓库反复踩过的坑（candidate_window 就是这么废掉的）。
+           "rerank_window": _rp.rerank_budget(
+               10 ** 6, os.environ.get("RAG_RERANK_CANDIDATES"))}
 retriever = vectorstore.as_retriever(search_kwargs={"k": 10})
 
 # 强制重排模型在 CPU 上运行，把宝贵的显存全留给 Qwen
@@ -191,6 +197,16 @@ RERANKER_PATH = (os.getenv("RAG_RERANKER_PATH") or "BAAI/bge-reranker-base").str
 logger.info(f"🔍 重排模型: {RERANKER_PATH}")
 reranker = FlagReranker(RERANKER_PATH, use_fp16=False)
 
+# ⚠️ FlagEmbedding 的 tokenizer 是 HuggingFace fast tokenizer（Rust 实现），
+# compute_score 内部会 `enable_truncation` 做可变借用，**同一个实例不能并发调用**。
+# 实测（2026-11-26）：模型一次拆出两个检索子查询时，LangGraph 的 ToolNode 并发执行
+# 两个 search_knowledge_base，两路同时进 compute_score →
+#   RuntimeError: Already borrowed
+# 一路直接抛「检索工具内部发生致命错误」，那一路的证据全丢（表现为 sources 少一个法）。
+# 这把锁把重排串行化：低并发下几乎无感，并发时用吞吐换正确性——宁可慢一点，
+# 也不能让一路子查询静默消失。
+_RERANK_LOCK = threading.Lock()
+
 
 # ========== 3.1 会话级实体记忆（防串台的基础设施） ==========
 # 记忆的内容是【上一轮点名的法】：优先「法名+条号」，没有条号就记法名。
@@ -200,8 +216,10 @@ reranker = FlagReranker(RERANKER_PATH, use_fp16=False)
 # 指代词表：用于判断"这一轮是不是在追问上一轮的实体"
 # 注意：不收 "该"/"其"——它们会命中"应该""其他""其实"等常用词，造成无辜强制检索
 PRONOUNS = ("这位", "那位", "这只", "这个", "那个", "他", "她", "它")
-# (?<!其) 是为了避开"其他"里的那个"他"
-_PRONOUN_RE = re.compile(r'这位|那位|这只|这个|那个|(?<!其)他|她|它')
+# (?<!其) 是为了避开"其他""其它"里的那个代词字。
+# 「其它」一度漏了负向断言：法律文本里"其它情形""其它组织"极常见，
+# 命中之后会把上一轮的实体硬塞进一个本来通顺的问句，query 直接被改写坏。
+_PRONOUN_RE = re.compile(r'这位|那位|这只|这个|那个|(?<!其)他|她|(?<!其)它')
 
 # thread_id -> 上一轮出现过的实体列表。
 # 作用：当 Qwen 7B 偷懒没有改写代词时，做一次"确定性的兜底改写"，不依赖大模型自觉。
@@ -936,13 +954,23 @@ def _search_knowledge_base_impl(query: str = "", original_query: str = "") -> st
             vector_ret = vectorstore.as_retriever(search_kwargs={"k": 10})
             ensemble = EnsembleRetriever(retrievers=[bm25_retriever, vector_ret], weights=[0.4, 0.6])
 
-        # 多跳检索用改写后的句子（指代已消解，召回更准）
+        # 单次检索（用改写后的句子：指代已消解，召回更准）。
+        #
+        # 这里原来是 multi_hop_retrieve：一套「docs<5 且原句关键词没全中 → 拿缺失
+        # 关键词再查一轮」的规则补查，max_hops=2。2026-11-26 撤掉，三条理由：
+        #   ① 它只会「补词」，不会判断「问题有没有被答到」。问「税率几档、申报期限
+        #      多久」只召回其中一问时，关键词覆盖也够，永远不触发；
+        #   ② 与 assess 节点职责重叠（一个是关键词覆盖、一个是语义充分性），
+        #      两层同时补查会互相打架，且内层 max_hops 写死、线上不可观测；
+        #   ③ 补什么由谁定，是这个环节的唯一价值。拆缺失词是「把原句切碎再查」，
+        #      模型给的 next_query 是「换一套说法再查」——后者才能把口语翻成法条术语。
+        # 消融记录：71 题在同一批语料上两次实现分数与分组一致（见 REGRESS 记录）。
         with _obs.stage("retrieve"):
-            docs = multi_hop_retrieve(search_query, ensemble, max_hops=2)
+            docs = ensemble.invoke(search_query)
 
         # 作用域兜底：两路都已收窄，这里仍然过一遍。
-        # 理由是 multi_hop_retrieve 内部会再调一次 ensemble，任何一处漏传作用域
-        # 都会让别的法的块混进来 —— 而那种错（有来源、有分数、但不是问的那部法）
+        # 单次检索已经不可能跨法（向量 filter + BM25 masked），这一层留作断言：
+        # 作用域只要有一边漏传（有来源、有分数、但不是问的那部法），
         # 从外部完全看不出来，只能在这一层卡死。
         if scoped_files:
             _allow = set(scoped_files)
@@ -984,11 +1012,14 @@ def _search_knowledge_base_impl(query: str = "", original_query: str = "") -> st
         # padding 是按 batch 内最长动态算的，改它纯属空操作。
         # 窗口、门槛、加成、top-k 的唯一来源是 retrieval_policy（来历见那个文件的文件头）。
         # 这里只负责"取下标 → 打分 → 交给策略选块"，不再自带任何阈值判断。
-        # 窗口 = 候选数（默认全量，永不截断）。
+        # 窗口默认 12（`retrieval_policy.DEFAULT_RERANK_WINDOW`）：只精排 RRF
+        # 排出的前 12 块。恢复截断的理由与 12 的来历见 rerank_budget 的 docstring ——
+        # 全量精排等于按候选数付钱（实测候选 14~29、中位 18，云端 2 核 0.35s/对
+        # 就是 6.3s/题），而正确块在 RRF 里的最差位次实测是 7，砍到 12 零损失。
+        # 这也是 RRF 的排序唯一真正生效的地方：谁进这 12 块由它决定。
         # 原来按**索引规模**分档（300 以上 16、1000 以上 24）是错的判据：
         # 候选数由 k 决定，跟库有多大无关 —— 31,856 块的库里一次查询仍然只有
-        # BM25 的 10 + 向量的 10。实测 5 次候选 11/13/19/20/19，全部 < 24，
-        # 那条规则从上线起一次都没触发过。详见 rerank_budget 的说明。
+        # BM25 的 k + 向量的 k，那条规则从上线起一次都没触发过。
         max_candidates = _rp.rerank_budget(
             len(docs), os.environ.get("RAG_RERANK_CANDIDATES")
         )
@@ -998,8 +1029,9 @@ def _search_knowledge_base_impl(query: str = "", original_query: str = "") -> st
             docs = docs[: len(keep)]
 
         # 重排序（用改写后的 query 打分，语义对齐更准）
+        # 加锁理由见 _RERANK_LOCK：tokenizer 不能并发，否则 "Already borrowed"。
         pairs = [[search_query, doc.page_content] for doc in docs]
-        with _obs.stage("rerank"):
+        with _obs.stage("rerank"), _RERANK_LOCK:
             scores = reranker.compute_score(pairs, normalize=True)
         # 只有一个候选时 compute_score 返回标量而不是列表（select 内部也兜了一次，
         # 这里先转成列表只是为了让入参类型统一）
@@ -1052,6 +1084,16 @@ def _search_knowledge_base_impl(query: str = "", original_query: str = "") -> st
         )
         best_raw = selection.best_raw
 
+        # 把「本次检索的最高原始分」挂到请求 trace 上，不管落不落空。
+        # 为什么必须包含落空的这一支：拒答时 confidence 是 None、sources 与 contexts
+        # 都被清空，外部只看到"知识库没有"，**看不到它离门槛有多近**。
+        # 而标定门槛要的恰恰是这个数——只统计"答出来的题"全是正例，画不出分界线。
+        # 2026-11-26 实测 40 条 OOD 时踩到过：30 条拒答题的分数全线丢失，只能去翻日志。
+        try:
+            _obs.current().note(retrieval_top1=round(float(best_raw), 4))
+        except Exception:  # noqa: BLE001
+            pass
+
         if not selection.relevant:
             logger.info(
                 f"🕳️ 检索落空：top1={best_raw:.4f} < 门槛 {min_relevant}，判定知识库无相关内容"
@@ -1098,7 +1140,33 @@ def _search_knowledge_base_impl(query: str = "", original_query: str = "") -> st
         _obs.current().note(
             route="hybrid", candidates=len(docs), top1=best_raw, chunks=len(results)
         )
-        return "\n\n---\n\n".join(results)
+
+        # 派生文件缺口：用户问的是「X 实施条例 / 实施细则 / 司法解释（五）」，
+        # 库里只有母法 X。判定在 law_scope.derived_gap，这里只负责把话说清楚。
+        #
+        # 为什么不能闷声拿母法作答（40 条 OOD 实测）：10 条近名法题里 9 条走了这条路，
+        # top1 分数 0.86~0.9998，相关性门槛完全无能为力——它检索得又准又稳，
+        # 只是答的不是用户问的那份文件。最坏的一条是「《公司法》司法解释（五）」，
+        # 库里只有二三四，模型直接编出了（五）的内容。
+        # 也不拒答：母法条文对用户仍然有用，因为「没有细则」就不说「法怎么规定」更糟。
+        _gap_note = ""
+        try:
+            _gaps = _law_scope.derived_gap(original_query or query, _all_source_files())
+            if _gaps:
+                _names = "、".join(f"《{u}》" for u, _ in _gaps)
+                _parents = "、".join(
+                    f"《{re.split(r'[_0-9]', _law_scope.law_stem(f))[0]}》" for _, f in _gaps
+                )
+                _gap_note = (
+                    f"【知识库未收录：{_names}】以下是母法 {_parents} 的相关条文。"
+                    f"两份文件的条文并不相同，回答时必须明确说明「知识库未收录你要的那份，"
+                    f"以下是对应母法的规定」，不要把母法条文说成是那份文件的规定。\n\n"
+                )
+                logger.warning(f"📄 派生文件缺口：{_names} → 用母法 {_parents}（已要求声明）")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"⚠️ 派生文件缺口判定失败（忽略）: {e}")
+
+        return _gap_note + "\n\n---\n\n".join(results)
 
     except Exception as e:
         import traceback
@@ -1133,58 +1201,6 @@ def search_knowledge_base(query: str = "", original_query: str = "") -> str:
     result = _search_knowledge_base_impl(query, original_query)
     _retrieval_cache.store(query, original_query, result)
     return result
-
-
-def multi_hop_retrieve(query: str, retriever, max_hops=2):
-    """规则驱动的多跳检索"""
-    logger.info(f"🔍 开始多跳检索，查询：{query}")
-
-    def extract_keywords(text, min_len=2):
-        words = re.findall(r'[\u4e00-\u9fa5a-zA-Z]+', text)
-        stopwords = {'的', '了', '在', '是', '我', '有', '和', '就', '不', '人', '都', '一', '一个', '上', '也', '很',
-                     '到', '说', '要', '去', '你', '会', '着', '没有', '看', '好', '自己', '这'}
-        return [w for w in words if w not in stopwords and len(w) >= min_len]
-
-    collected_docs = []
-    original_keywords = extract_keywords(query)
-    current_query = query
-    last_query = None
-
-    for hop in range(max_hops):
-        if current_query == last_query:
-            logger.warning("⚠️ 查询未变化，提前终止")
-            break
-        last_query = current_query
-        logger.info(f"🔁 第 {hop + 1} 轮检索，查询：{current_query}")
-
-        docs = retriever.invoke(current_query)
-        if not docs:
-            break
-        collected_docs.extend(docs)
-
-        if len(collected_docs) >= 10:
-            logger.info(f"  已检索到 {len(collected_docs)} 个文档，停止检索")
-            break
-
-        if hop == 0 and len(docs) < 5:
-            combined_text = " ".join([d.page_content for d in docs])
-            covered = sum(1 for kw in original_keywords if kw in combined_text)
-            if covered < len(original_keywords):
-                missing_keywords = [kw for kw in original_keywords if kw not in combined_text]
-                if missing_keywords:
-                    current_query = " ".join(missing_keywords[:3])
-                    logger.info(f"  生成第二轮查询：{current_query}")
-                    continue
-        break
-
-    seen = set()
-    unique_docs = []
-    for doc in collected_docs:
-        if doc.page_content not in seen:
-            seen.add(doc.page_content)
-            unique_docs.append(doc)
-    logger.success(f"✅ 多跳检索完成，共 {len(unique_docs)} 个文档")
-    return unique_docs
 
 
 # 只暴露一个检索入口：search_knowledge_base。
@@ -1227,6 +1243,10 @@ from sanitizer import (
 # 工具决策的兜底判据（纯函数，零依赖，单测在 tests/test_decide_guard.py）。
 # 它只回答一个问题：这次"没有 tool_calls"到底是模型判断，还是模型沉默？
 import decide_guard as _dg
+
+# 证据充分性评估与决策格式纠错的判据（同样纯函数，单测在 tests/test_assess_guard.py）。
+# 放独立模块的原因和 decide_guard 一样：conftest 刻意不 import rag_agent。
+import assess_guard as _ag
 
 
 def _forge_tool_call(query: str, original_query: str) -> dict:
@@ -1394,6 +1414,45 @@ def _current_turn_messages(messages: Sequence[BaseMessage]) -> List[BaseMessage]
 def _turn_has_tool_result(messages: Sequence[BaseMessage]) -> bool:
     """本轮是否已经跑过工具（防止强制检索死循环）"""
     return any(isinstance(m, ToolMessage) for m in _current_turn_messages(messages))
+
+
+def _prev_user_question(messages: Sequence[BaseMessage]) -> str:
+    """上一轮用户问的是什么（当前轮之前最后一条 HumanMessage）。
+
+    话题判定需要它，但它不该占一份存储：历史本来就在 state 里，
+    再往 `_ENTITY_MEMORY` 旁边加一个 `_LAST_QUESTION` 只会多一处会不同步的副本
+    （后端重启、多 worker、会话恢复，三处都可能让两份记忆对不上）。
+    """
+    last_human_idx = -1
+    for i, m in enumerate(messages):
+        if isinstance(m, HumanMessage):
+            last_human_idx = i
+    if last_human_idx <= 0:
+        return ""
+    for m in reversed(list(messages)[:last_human_idx]):
+        if isinstance(m, HumanMessage):
+            return m.content if isinstance(m.content, str) else str(m.content)
+    return ""
+
+
+async def _judge_topic_llm(prev_q: str, cur_q: str) -> Optional[str]:
+    """模糊区才问模型（RAG_TOPIC_JUDGE=llm 时启用，默认关闭）。
+
+    默认关的理由：这套判据只在多轮里生效，而评测集 71 题全是单轮，
+    调模型的收益无法用现有指标衡量；每题多一次往返的代价却是确定的。
+    规则能覆盖的情形（点了法名 / 带代词）本来就不该花钱。
+    """
+    try:
+        resp = await asyncio.wait_for(
+            cloud_llm.ainvoke([HumanMessage(
+                content=_tg.TOPIC_PROMPT.format(prev=prev_q, cur=cur_q)
+            )]),
+            timeout=float(os.getenv("RAG_TOPIC_TIMEOUT") or 6),
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"⚠️ 话题模型判定失败，按 same 处理: {e}")
+        return None
+    return _tg.parse_topic(getattr(resp, "content", "") or "")
 
 
 def _thread_id_of(config) -> str:
@@ -1684,6 +1743,25 @@ def _coerce_tool_calls(tool_calls: list) -> list:
     return fixed
 
 
+async def _retry_decision(llm, prompt_messages, bad_output: str):
+    """把上一次的坏输出回填给模型，让它按约定重来一次。
+
+    为什么必须带超时和次数上限：这个项目曾经为了「照抄原文」写了一条硬规则，
+    单题延迟从 13 秒拖到 100 秒以上，最后整条回滚。重试属于同一类风险，
+    所以这里只有一次机会、8 秒硬顶，失败就退回原有兜底逻辑。
+    提示词文案在 assess_guard.retry_hint（可单测）。
+    """
+    hint = _ag.retry_hint(bad_output)
+    try:
+        return await asyncio.wait_for(
+            llm.ainvoke(list(prompt_messages) + [HumanMessage(content=hint)]),
+            timeout=float(os.getenv("RAG_DECIDE_RETRY_TIMEOUT") or 8),
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"⚠️ 决策格式重试失败，走原有兜底: {e}")
+        return None
+
+
 async def _run_tool_decision(prompt_messages: List[BaseMessage], last_user_msg: str):
     """
     阶段 1：让「带工具」的模型做一次非流式决策。
@@ -1721,6 +1799,27 @@ async def _run_tool_decision(prompt_messages: List[BaseMessage], last_user_msg: 
 
     # 统一改道：结构化返回和正文还原这两条路都可能带回旧工具名，一并收敛到唯一入口
     tool_calls = _coerce_tool_calls(tool_calls)
+
+    # ---- 格式纠错回填（一次，带超时）----
+    # 到这里还没拿到 tool_calls，说明模型要么在说 need_tool=false，要么把格式写坏了。
+    # 只有后者值得回填：把坏输出贴回去 + 重申两种合法形态，让它重来一次。
+    # 开关 RAG_DECIDE_RETRY=0 可关（做消融时用）。
+    if not tool_calls and (os.getenv("RAG_DECIDE_RETRY") or "1").strip().lower() not in ("0", "false", "off"):
+        raw_before = decision.content if isinstance(decision.content, str) else ""
+        if _ag.looks_like_broken_decision(raw_before):
+            logger.warning(f"🔁 决策输出不合约定，回填重试一次: {raw_before.strip()[:80]!r}")
+            retried = await _retry_decision(llm_with_tools, prompt_messages, raw_before)
+            if retried is not None:
+                decision = retried
+                tool_calls = list(getattr(decision, "tool_calls", None) or [])
+                if not tool_calls:
+                    raw_retry = decision.content if isinstance(decision.content, str) else ""
+                    tool_calls = _parse_tool_calls_from_text(raw_retry)
+                tool_calls = _coerce_tool_calls(tool_calls)
+                logger.info(
+                    f"🔁 重试结果：{'拿到工具调用' if tool_calls else '仍未给出工具调用'}"
+                    f"（content={(decision.content or '')[:60]!r}）"
+                )
 
     if not tool_calls:
         raw = decision.content if isinstance(decision.content, str) else ""
@@ -1776,6 +1875,16 @@ def _stamp_original_query(tool_calls: list, last_user_msg: str, thread_id: str) 
     current_entities = _law_entities_in(last_user_msg)
     prev_entities = _ENTITY_MEMORY.get(thread_id, [])
 
+    # 一次给出多个检索调用 = 模型在拆子问题（实测：「经济补偿 + 停工留薪期」被拆成
+    # 「用人单位解除劳动合同的经济补偿标准」和「工伤职工停工留薪期工资如何发放」）。
+    # 这种时候**必须保留各自 query**：工具里「自包含问句用原话检索」的规则会拿
+    # original_query 覆盖 query，一旦注入原话，两条调用就变成同一句检索——
+    # 实测两次检索各返回 17 块、rerank 各 12 块、结果完全重复，
+    # 等于白跑一遍，而且模型拆出来的第二个子问题被丢掉了。
+    multi_call = len(tool_calls) > 1
+    if multi_call:
+        logger.info(f"🧩 本轮 {len(tool_calls)} 个检索调用（子问题分解），保留各自 query，不注入原话")
+
     for tc in tool_calls:
         # 只给检索类工具注入，其它工具注入会触发参数校验错误
         if tc.get("name") not in SEARCH_TOOLS:
@@ -1792,10 +1901,11 @@ def _stamp_original_query(tool_calls: list, last_user_msg: str, thread_id: str) 
             args["query"] = fallback_query
             logger.warning(f"  ⚠️ query 未消解代词，已确定性兜底改写 → {fallback_query!r}")
 
-        args["original_query"] = last_user_msg
+        # 多调用时留空：让 _query_is_self_contained("") 返回 False，各自用模型给的 query
+        args["original_query"] = "" if multi_call else last_user_msg
 
         logger.info(f"  工具名: {tc.get('name')}")
-        logger.info(f"  用户原话注入: {last_user_msg!r}")
+        logger.info(f"  用户原话注入: {'' if multi_call else last_user_msg!r}")
         logger.info(f"  最终参数: {args}")
 
     # 会话实体记忆：只有本轮出现了实体才更新（追问时仍可复用上一轮）
@@ -1804,6 +1914,133 @@ def _stamp_original_query(tool_calls: list, last_user_msg: str, thread_id: str) 
         logger.info(f"🧷 会话[{thread_id[:8]}]实体记忆更新为: {current_entities}")
 
     return tool_calls
+
+
+# ========== 8.05 证据充分性评估（唯一的模型自主环节）==========
+# 为什么加这一步
+# ────────────
+# 原来 tools 跑完直接回 agent，agent 因为 already_retrieved=True 就进阶段 2 生成，
+# 整条链是「一次决策 + 一次检索 + 一次生成」，没有任何地方会问「这些证据够不够」。
+#
+# 补查这件事一度有两个实现，现在只剩这里一个：
+#   · 旧的 multi_hop_retrieve（关键词覆盖启发式）已于 2026-11-26 删除。它只会「补词」，
+#     不会判断「问题本身有没有被答到」——
+#       · 问题有两问（「税率多少、申报期限多久」），只覆盖了其中一问 → 不触发
+#       · 证据里出现相同词汇但答的是另一件事（近名法、同词不同义）→ 不触发
+#       · 真正缺的那部分需要换一套说法（口语 → 法条术语）→ 关键词法给不出新 query
+#   删掉它是「替换」不是「叠加」：补什么 query 从此由模型给，不是把原句拆成词。
+# 让模型在「证据已经摆在面前」的位置做一次判断，这是它最有信息量的时刻，
+# 也是这套系统里唯一一处真正的「看结果再决定下一步」——ReAct 的正确落点。
+#
+# 成本与护栏
+# ──────────
+# · 每题最多补查一次（数带 tool_calls 的 AIMessage 轮次，>=2 直接放行），
+#   配合 should_continue 的 3 次上限双保险
+# · 高分且块数够的题直接跳过，不调模型（RAG_ASSESS_SKIP_SCORE，默认 0.90）
+# · 最高分低于相关性门槛（0.15）不补：那不是「缺一块」，是「库里没有」，
+#   补一次必然还是空（实测 3 次补查里有 2 次是 OOD 题白补）
+# · 一次调用带硬超时（RAG_ASSESS_TIMEOUT，默认 8s），超时按「足够」处理，绝不阻塞出答案
+# · 没检索到任何证据（OOD 题）不评估：没证据时模型也无从判断「缺什么」
+# · 全局开关 RAG_ASSESS=0 可整段关掉，方便做消融
+# 提示词与纯判据在 assess_guard.py（和 decide_guard 一样，可进 0.2 秒那档 CI）。
+
+
+def _assess_llm():
+    """评估用哪个模型。默认云端：这一步的输出必须是严格 JSON，7B 在这类格式上不稳。"""
+    mode = (os.getenv("RAG_ASSESS_PROVIDER") or "cloud").strip().lower()
+    return local_llm if mode == "local" else cloud_llm
+
+
+async def assess_node(state: AgentState, config: RunnableConfig = None):
+    """证据充分性评估。返回空 dict 表示「放过」，返回带 tool_calls 的消息表示「再查一次」。"""
+    if (os.getenv("RAG_ASSESS") or "1").strip().lower() in ("0", "false", "off"):
+        return {}
+
+    turn = _current_turn_messages(state["messages"])
+    # 数「已经发起过几轮工具调用」，不是数 ToolMessage 条数。
+    # 差别是实测出来的：模型一次给出 2 个 tool_calls（拆子问题）时，ToolNode 会产出
+    # 2 条 ToolMessage，按条数算会误判成「已经补查过」，把真正的补查机会吞掉。
+    rounds = sum(
+        1 for m in turn
+        if isinstance(m, AIMessage) and getattr(m, "tool_calls", None)
+    )
+    contexts = _contexts_from_turn(turn)
+    scores = _scores_from_turn(turn)
+    # None 表示「这批块没有 rerank 分」（条文引用图给的确定性事实），
+    # 不能当成 0 分——否则图谱块会被「分数太低」那条规则误拦。
+    top = scores[0] if scores else None
+    try:
+        skip_at = float(os.getenv("RAG_ASSESS_SKIP_SCORE") or 0.90)
+    except ValueError:
+        skip_at = 0.90
+
+    # 「最多补一次 / 没证据不评估 / 高分跳过」三个判断都在 assess_guard.decide_skip，
+    # 这里只负责打日志和决定要不要调模型。
+    skip, reason = _ag.decide_skip(len(contexts), top, rounds, skip_at=skip_at)
+    if skip:
+        logger.info(f"🧪 证据评估：{reason}")
+        return {}
+
+    question = ""
+    for m in reversed(turn):
+        if isinstance(m, HumanMessage):
+            question = m.content if isinstance(m.content, str) else str(m.content)
+            break
+    if not question.strip():
+        return {}
+
+    evidence = "\n\n".join(c[:400] for c in contexts[:5])
+    score_txt = f"{top:.4f}" if top is not None else "无（图谱块）"
+    user_block = (
+        f"用户问题：{question}\n\n"
+        f"已检索到的条文（共 {len(contexts)} 块，最高相关分 {score_txt}）：\n{evidence}"
+    )
+
+    t0 = time.perf_counter()
+    try:
+        resp = await asyncio.wait_for(
+            _assess_llm().ainvoke([
+                SystemMessage(content=_ag.SYSTEM_PROMPT_ASSESS),
+                HumanMessage(content=user_block),
+            ]),
+            timeout=float(os.getenv("RAG_ASSESS_TIMEOUT") or 8),
+        )
+    except Exception as e:  # noqa: BLE001
+        # 超时/网络失败一律按「足够」处理：宁可少一次补查，也不能让出答案卡在这里。
+        logger.warning(f"⚠️ 证据评估失败或超时，按「足够」处理: {e}")
+        return {}
+
+    raw = resp.content if isinstance(resp.content, str) else str(getattr(resp, "content", ""))
+    verdict = _ag.parse_verdict(raw)
+    cost = time.perf_counter() - t0
+    if verdict is None or verdict.get("sufficient", True):
+        logger.info(f"🧪 证据评估：足够（{len(contexts)} 块，{cost:.1f}s）")
+        return {}
+
+    next_q = _ag.build_query(verdict)
+    if not next_q:
+        logger.info("🧪 证据评估：判不够但没给 next_query，放行")
+        return {}
+
+    logger.warning(
+        f"🧪 证据评估：不够（{len(contexts)} 块，{cost:.1f}s）"
+        f"missing={verdict.get('missing')!r} → 补查 query={next_q!r}"
+    )
+    # original_query 故意传空串：工具里「自包含问句用原话检索」的规则会拿
+    # original_query 覆盖 query，补查就退化成把第一次的检索原样再跑一遍
+    # （实测日志：模型给了新 query，实际检索仍是原话，两次结果一模一样）。
+    # 空串让 _query_is_self_contained 返回 False，强制用评估给出的这句话。
+    return {"messages": [
+        AIMessage(content="", tool_calls=[_forge_tool_call(next_q, "")])
+    ]}
+
+
+def should_assess_retry(state: AgentState) -> str:
+    """评估节点之后：带 tool_calls 就回去查，否则进生成。"""
+    last = state["messages"][-1]
+    if getattr(last, "tool_calls", None):
+        return "tools"
+    return "agent"
 
 
 # ========== 8.1 模型节点 ==========
@@ -1822,6 +2059,21 @@ async def agent_node(state: AgentState, config: RunnableConfig = None):
 
     current_entities = _law_entities_in(last_user_msg)
     prev_entities = _ENTITY_MEMORY.get(thread_id, [])
+
+    # 多轮话题判定（topic_guard）。判两件事：这轮要不要沿用上轮实体做代词消解、
+    # 生成时要不要拼旧摘要。判错了的代价不对称：
+    #   · 该拼没拼 → 追问失去上下文（模型只会反问"您指哪部法"）
+    #   · 不该拼却拼了 → 旧话题混进答案（"与前述试用期规定不同…"），从外部看不出
+    # 所以只有判出 switch 才真的掐掉，unclear 一律按 same 处理。
+    _prev_q = _prev_user_question(messages)
+    _topic, _topic_why = _tg.continuity(_prev_q, prev_entities, last_user_msg, current_entities)
+    if _topic == _tg.UNCLEAR and (os.getenv("RAG_TOPIC_JUDGE") or "").strip().lower() == "llm":
+        _topic = await _judge_topic_llm(_prev_q, last_user_msg) or _topic
+    if _topic == _tg.SWITCH:
+        # 换话题时把上一轮实体摘掉：本轮若没点法名（"税率是多少"），
+        # 「它/该法」就会指到上一部法，query 整体跑偏。
+        prev_entities = []
+        logger.info(f"🧭 话题判定：switch（{_topic_why}），不沿用上轮实体、不拼旧摘要")
 
     # ==============================================================
     # 阶段 1：判断是否需要调用工具（非流式）
@@ -1893,7 +2145,11 @@ async def agent_node(state: AgentState, config: RunnableConfig = None):
     base_prompt = SYSTEM_PROMPT_ANSWER_WITH_DOCS if already_retrieved else SYSTEM_PROMPT_ANSWER_NO_DOCS
     # 摘要只拼在**生成阶段**，不参与检索决策：如果把它塞进决策 prompt，
     # 模型很容易把"更早聊过的川菜"当成"这次也要查川菜"，query 一污染召回就跑偏。
-    _sum_block = _summary_block(thread_id)
+    #
+    # 话题变了就不拼：摘要里全是旧话题，拼进去的后果不是答错，而是答案里多出
+    # 「与前述…不同」这类背景噪音——每条都对，只是不该出现在这题里。
+    # 这也是「多轮串台」最隐蔽的形态：分数不掉、status 正常，只有人看才觉得怪。
+    _sum_block = "" if _topic == _tg.SWITCH else _summary_block(thread_id)
     system_prompt = SystemMessage(
         content=f"{_sum_block}\n\n{base_prompt}" if _sum_block else base_prompt
     )
@@ -1990,15 +2246,23 @@ def should_continue(state: AgentState) -> str:
 
 
 # ========== 10. 构建工作流 ==========
+# 拓扑：agent →（要不要查）→ tools → assess →（够不够）→ agent/生成
+# assess 是唯一可能回环的地方：它判「不够」会带着新 query 再进 tools 一次，
+# 第二次回来时 ToolMessage 已有 2 条，assess 直接放行（最多补查一次）。
 workflow = StateGraph(AgentState)
 workflow.add_node("agent", agent_node)
 workflow.add_node("tools", tool_node)
+workflow.add_node("assess", assess_node)
 workflow.set_entry_point("agent")
 workflow.add_conditional_edges("agent", should_continue, {
     "tools": "tools",
     END: END
 })
-workflow.add_edge("tools", "agent")
+workflow.add_edge("tools", "assess")
+workflow.add_conditional_edges("assess", should_assess_retry, {
+    "tools": "tools",
+    "agent": "agent",
+})
 
 checkpointer = MemorySaver()
 app = workflow.compile(checkpointer=checkpointer)
@@ -2075,6 +2339,10 @@ _NO_EVIDENCE_MARKERS = (
     "图谱检索出错",
     "检索工具执行失败",
     "检索问题为空",
+    # 点名法库里没有时的回执。它也是"没有证据"，不是一块证据——
+    # 漏了这条的后果实测过：assess 把它当成 1 块证据，于是判定"不够"再补查一次，
+    # 而补查必然还是空（missing_laws 在检索前就判死了），白花一个来回。
+    "知识库中没有收录",
 )
 
 
@@ -2237,6 +2505,23 @@ def _build_answer_meta(turn_messages: Sequence[BaseMessage], raw_content: str,
     # 只标状态不改答案——流式 token 已经吐出去了，改文本等于对用户撒谎。
     hedged = _hedged_guess(meta.get("answer", ""))
     signals["hedged_guess"] = hedged
+
+    # 数值断言核查：答案里的百分比/金额/期限，逐个到证据里找（faithfulness.py）。
+    # 这是唯一能抓「没有声明词、语气很肯定、数字是编的」那类幻觉的判据——
+    # hedged_guess 要求先出现「大概/据推测」才启动，模型直接编一个数它抓不到。
+    #
+    # 只写诊断字段，不改答案、不改 status：
+    #   · 不改答案：流式 token 已经吐给用户，事后改文本等于对用户撒谎；
+    #   · 不改 status：answered/out_of_scope/missed/ungrounded 四态是定稿口径，
+    #     加一态会让历史报告失去可比性，而这个信号的准确率还没到能定生死的程度。
+    _missing_nums = _fa.unsupported_numbers(meta.get("answer", ""), contexts) if contexts else []
+    signals["unsupported_numbers"] = _missing_nums
+    signals["number_check"] = (
+        "skipped" if not contexts else ("suspicious" if _missing_nums else "ok")
+    )
+    if _missing_nums:
+        logger.warning(f"🔢 数值核对：答案含证据中没有的数值 {_missing_nums}")
+
     meta["confidence"] = confidence
     meta["status"] = _answer_status(signals["abstained"], has_evidence, hedged)
     meta["contexts"] = contexts
@@ -2246,43 +2531,38 @@ def _build_answer_meta(turn_messages: Sequence[BaseMessage], raw_content: str,
         context_str = "\n".join(contexts)
         used_graph = any("图谱检索结果" in m.content for m in turn_messages
                          if isinstance(m, ToolMessage) and isinstance(m.content, str))
-        if not used_graph and not _check_faithfulness(context_str, meta["answer"]):
-            meta["answer"] = meta["answer"] + "\n\n⚠️ 以上回答部分内容可能未经上下文证实，请核实。"
-            signals["faithfulness"] = False
+        verdict = _check_faithfulness(context_str, meta["answer"])
+        signals["faithfulness"] = verdict or "unknown"
+        if not used_graph and not _fa.is_faithful(verdict):
+            meta["answer"] = meta["answer"] + "\n\n⚠️ 以上回答与检索到的条文存在出入，请以条文原文为准。"
 
     return meta
 
 
 
-def _check_faithfulness(ctx: str, answer: str) -> bool:
-    """用本地模型核对答案与上下文是否有明显矛盾（仅同步/离线路径使用）。
+def _check_faithfulness(ctx: str, answer: str) -> Optional[str]:
+    """用模型核对答案是否忠于证据，返回 supported / contradicted / unsupported。
 
-    原实现是 `return "是" in response.content`：模型回"不是，答案与上下文矛盾"时
-    因为含"是"被判为通过，这道防线等于不存在。现在三级判定：
-      否定式开头 → 不通过；肯定式开头 → 通过；其余走全文兜底
-      （兜底要求"含是"且"不含任何否定词"，避免误杀"一致，是"这类说法）。
+    改的是判据形态，不是「再判一次」：
+      · 旧版只回是/否，只能判「矛盾」，判不了「证据里根本没这条」——
+        而后者才是法律问答最常见的幻觉形态（补一个法定要件、编一个前提）。
+      · 旧版的解析还有硬 bug：`"是" in content`，模型回「不是，与上下文矛盾」时
+        因为含「是」被判通过，防线等于不存在（2026-11 已修，现改为三值更彻底）。
+    三值的定义与解析在 faithfulness.py，解析不出来时返回 None（= 不判断，放行）。
     """
-    judge_prompt = f"""你是一个事实核查专家。请判断以下答案中的每一条信息，是否和上下文有任何明显矛盾，如没有就回答"是"。
-上下文：
-{ctx}
-答案：
-{answer}
-请只回答"是"或"否"。不要解释。"""
     try:
-        response = local_llm.invoke([HumanMessage(content=judge_prompt)])
+        response = local_llm.invoke(
+            [HumanMessage(content=_fa.build_faith_message(ctx, answer))]
+        )
     except Exception as e:  # noqa: BLE001
         # 核查本身挂了，既不等于"答案有问题"也不等于"没问题" → 放过，只记日志
         logger.warning(f"⚠️ 事实核查调用失败，跳过: {e}")
-        return True
+        return None
 
-    content = (response.content or "").strip()
-    head = re.split(r"[，,。.；;！!？?\n]", content, maxsplit=1)[0].strip().strip("「」“”\"'")
-    if head.startswith(("不是", "并非", "不正确", "否", "不能", "没有", "无法")):
-        return False
-    if head.startswith("是"):
-        return True
-    _NEG_WORDS = ("不是", "并非", "不正确", "矛盾", "不一致", "不符")
-    return ("是" in content) and not any(w in content for w in _NEG_WORDS)
+    verdict = _fa.parse_verdict(getattr(response, "content", "") or "")
+    if verdict and verdict != _fa.SUPPORTED:
+        logger.warning(f"⚠️ 忠实度核查：{verdict}")
+    return verdict
 
 
 def _finalize_conversation(result):
@@ -2579,5 +2859,4 @@ async def aget_session_meta(thread_id: str = "test_user") -> dict:
                 f"块数={s.get('n_scores')}, 拒答={s.get('abstained')})"
             )
             return meta
-    return {}
     return {}
