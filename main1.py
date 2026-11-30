@@ -52,6 +52,7 @@ import retrieval_cache as _retrieval_cache   # 检索结果缓存；/health 暴�
 import redis_checkpoint as _ckpt             # 检查点后端（redis / memory）；/health 暴露当前用的是哪个
 import auth                      # 密码哈希 / 令牌签名 / 登录限流（纯标准库，见 auth.py）
 import app_store                 # 用户与对话归档（SQLite，见 app_store.py 的"为什么另起一张库"）
+import retrieval_policy as _rp   # 检索参数的唯一口径：窗口/门槛/top-k 与运行期从这里同源读取
 
 # 注意：import rag_agent 会加载重排模型，终端里看到 Loading weights 是正常的
 
@@ -130,6 +131,50 @@ app = FastAPI(
     description="基于 LangGraph + Qwen2.5 的本地知识库问答系统（真流式）",
     version="2.3.0",
 )
+
+
+def _log_effective_config() -> None:
+    """启动时把**实际生效**的检索参数喊出来，一行。
+
+    为什么非打不可
+    ──────────────
+    这个仓库吃过两次「改了没反应」，两次都不是写错代码：
+
+      ① `.env` 里用旧名 `RAG_RERANK_CANDIDATES` 把窗口钉在 12，改代码默认值等于没改；
+      ② 改完 .py 没重启进程，跑的还是老的那份内存镜像。
+
+    两次的共同点是：**从进程外面看不出它到底用了什么值**。正常人验证的手法是
+    "我看了一眼代码"——但代码说的是默认值，不是生效值。这行日志让进程自己交代。
+
+    面试被问「你怎么确认改对了」，答案是指这行日志，不是指代码。
+
+    为什么不用 logger.debug：级别一调就看不见了。这行的信息量值得 info。
+    """
+    cfg = _rp.effective_config()
+    ck = _ckpt.describe_state()
+    scoped_k = (os.environ.get("RAG_SCOPED_K") or "").strip() or "15"
+    logger.info(
+        f"⚙️ 生效配置｜窗口={cfg['rerank_window']}（来源：{cfg['window_source']}）"
+        f"｜相关门槛={cfg['min_relevant']}｜top_k={cfg['top_k']}"
+        f"｜普通k=10 / 点名k={scoped_k}"
+        f"｜关键词加成={cfg['keyword_boost']}"
+        f"｜缓存={'on' if _retrieval_cache.enabled() else 'off'}"
+        f"｜检查点={ck.get('backend', '?')}"
+    )
+    # 第二条：只在真有问题时喊。启动日志里"安静"本身就是一种信息。
+    if "旧名" in str(cfg["window_source"]):
+        logger.warning(
+            f"⚠️ 窗口仍由旧名 {_rp.ENV_WINDOW_LEGACY} 提供，建议改名为 {_rp.ENV_WINDOW}"
+        )
+    if ck.get("backend") != "redis":
+        logger.warning(
+            f"⚠️ 检查点未落到 Redis（{ck.get('reason') or '未知原因'}）："
+            f"多轮只能靠进程内 saver，重启即断，之后靠 MySQL 回填最近几轮。"
+        )
+
+
+# 模块级调用：`uvicorn main1:app` 时也执行（云端就是这么起的），不依赖 __main__ 块。
+_log_effective_config()
 
 # 允许跨域：Streamlit 走的是服务端 requests，本来不需要；
 # 但如果你以后想用纯前端页面 / 浏览器直接调 /feedback，就不会被 CORS 挡住。
@@ -1034,5 +1079,12 @@ def clear_retrieval_cache():
 if __name__ == "__main__":
     import uvicorn
 
-    logger.info("🚀 正在启动 FastAPI 服务...")
-    uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")
+    # 默认端口 8020：与 systemd 的 rag-backend.service、scripts/regress_law.sh、
+    # eval_system/eval_tools/eval_ood 的 --base 默认值、README 全部对齐。
+    # 历史上这里写死 8000（早期手搓入口的遗留），于是「右键 Run main1.py」会把服务
+    # 起在 8000，而评测连 8020 失败——看起来像评测坏了，实际是端口漂移。
+    # 云端容器用 `uvicorn main1:app --port 8000`（模块方式），__name__ 不等于
+    # "__main__"，根本不进这个块，所以云端不受影响。
+    _port = int(os.getenv("RAG_PORT") or 8020)
+    logger.info(f"🚀 正在启动 FastAPI 服务...（port={_port}）")
+    uvicorn.run(app, host="0.0.0.0", port=_port, log_level="info")

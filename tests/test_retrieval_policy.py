@@ -56,11 +56,11 @@ def _pipeline(contents, scores, keywords, max_candidates, **kw):
 def test_default_window_keeps_forbidden_stone():
     """默认窗口必须让「禁魔石」进 top-5。
 
-    把 `DEFAULT_RERANK_CANDIDATES` 从 10 改回 6，这条立刻红 —— 这就是
+    把 `DEFAULT_RERANK_WINDOW` 从 12 改回 6，这条立刻红 —— 这就是
     "哪个测试会挡住你"的答案。
     """
     sel, kept = _pipeline(
-        CONTENTS_12, SCORES_12, KEYWORDS_T019, rp.DEFAULT_RERANK_CANDIDATES
+        CONTENTS_12, SCORES_12, KEYWORDS_T019, rp.DEFAULT_RERANK_WINDOW
     )
     picked = [kept[i] for i in sel.indices]
     assert len(picked) == 5
@@ -81,7 +81,7 @@ def test_window_6_loses_forbidden_stone():
 
 def test_default_window_is_at_least_ten():
     """再钉一道常量：窗口只能更大，不能更小。"""
-    assert rp.DEFAULT_RERANK_CANDIDATES >= 10
+    assert rp.DEFAULT_RERANK_WINDOW >= 10
 
 
 # ========== 事故 2：关键词硬占名额，高分被低分挤掉 ==========
@@ -253,49 +253,47 @@ def test_keyword_hit_count():
     assert rp.keyword_hit_count(["含小陈", "无关"], [0, 1], ["小陈"]) == 1
 
 
-# ========== 窗口必须随索引规模放大 ==========
+# ========== 窗口覆盖值只有一个读取入口 ==========
 #
-# 事故：语料从 145 块扩到 3196 块后，「苏州瑞运物流有限公司的对接人是谁」的
-# 20 个候选里正确那块排第 12 位，被窗口 10 截在门外 → top1 只有 0.1096
-# → 低于 0.15 门槛 → 判「检索落空」→ 拒答。检索其实找到了，是窗口太小。
-def test_window_keeps_production_scale_unchanged():
-    """生产规模（145 块）必须与原常量逐字一致，行为不能变。"""
-    assert rp.candidate_window(0) == rp.DEFAULT_RERANK_CANDIDATES
-    assert rp.candidate_window(145) == rp.DEFAULT_RERANK_CANDIDATES
-    assert rp.candidate_window(300) == rp.DEFAULT_RERANK_CANDIDATES
+# 事故（2026-11-30 复查时发现）：配置叫 RAG_RERANK_CANDIDATES（候选数），
+# 实际作用是窗口（只精排前 N 块）。.env、/health、缓存 key 签名、生产链路
+# 四处各读各的，改名必然漏一处 —— 漏掉的那处就是新的"改了代码不生效"。
+# 现在统一走 env_window()，下面几条钉住它的语义。
+
+def test_env_window_prefers_new_name():
+    env = {"RAG_RERANK_WINDOW": "8", "RAG_RERANK_CANDIDATES": "20"}
+    assert rp.env_window(env) == "8"
 
 
-def test_window_grows_with_index():
-    assert rp.candidate_window(301) > rp.DEFAULT_RERANK_CANDIDATES
-    assert rp.candidate_window(1000) >= 16
-    assert rp.candidate_window(3196) >= 20
+def test_env_window_falls_back_to_legacy_name():
+    # 云端那份 .env 还没改名，必须继续认
+    assert rp.env_window({"RAG_RERANK_CANDIDATES": "6"}) == "6"
 
 
-def test_window_never_exceeds_sane_bound():
-    for n in (0, 145, 300, 1000, 3196):
-        assert 1 <= rp.candidate_window(n) <= 24
+def test_env_window_ignores_blank_and_returns_none():
+    assert rp.env_window({}) is None
+    assert rp.env_window({"RAG_RERANK_WINDOW": "   "}) is None
+    assert rp.env_window({"RAG_RERANK_WINDOW": "", "RAG_RERANK_CANDIDATES": ""}) is None
 
 
-# ========== 环境变量只能调大窗口，不能压过规模下限 ==========
-#
-# 事故：.env 里写死 RAG_RERANK_CANDIDATES=10，而代码是 "env or candidate_window(...)"，
-# 环境变量永远为真 → 自适应窗口一次都没生效。7,000 块语料上日志仍是
-# "rerank 候选截断: 20 → 10"，正确块落在第 11–20 名照样被截掉。
-def test_env_override_cannot_shrink_below_scale_floor():
-    assert rp.rerank_window(7082, "10") == 24      # 环境变量写 10 也压不下去
-    assert rp.rerank_window(7082, 10) == 24
+def test_window_source_tells_which_name_won():
+    assert rp.window_source({"RAG_RERANK_WINDOW": "8"}) == "RAG_RERANK_WINDOW"
+    assert "旧名" in rp.window_source({"RAG_RERANK_CANDIDATES": "8"})
+    assert "默认值" in rp.window_source({})
 
 
-def test_env_override_can_enlarge():
-    assert rp.rerank_window(7082, "32") == 32
-    assert rp.rerank_window(145, "30") == 30
+def test_effective_config_matches_runtime():
+    cfg = rp.effective_config({"RAG_RERANK_WINDOW": "8", "RAG_MIN_RELEVANT": "0.2"})
+    assert cfg["rerank_window"] == 8
+    assert cfg["window_source"] == "RAG_RERANK_WINDOW"
+    assert abs(cfg["min_relevant"] - 0.2) < 1e-9
+    assert cfg["top_k"] == rp.TOP_K
+    # 没设环境变量时，窗口上报的必须是代码默认值，不是 0（0 会被读成"不截断"）
+    assert rp.effective_config({})["rerank_window"] == rp.DEFAULT_RERANK_WINDOW
 
 
-def test_env_unset_or_junk_falls_back_to_floor():
-    for bad in (None, "", "  ", "abc", "0", -3):
-        assert rp.rerank_window(7082, bad) == 24
-
-
-def test_production_scale_unchanged_under_override():
-    # 生产 145 块 + .env 的 10：和旧行为逐字一致
-    assert rp.rerank_window(145, "10") == 10
+def test_dead_adaptive_window_helpers_are_gone():
+    # 这两个函数从上线起一次都没触发过，且名字与作用不符，已删除。
+    # 留这条测试是为了防止有人"修好"它们又加回来。
+    assert not hasattr(rp, "candidate_window")
+    assert not hasattr(rp, "rerank_window")

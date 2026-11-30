@@ -13,7 +13,7 @@
 ────
     python selftest_local.py          # 全量（会加载 reranker，约 30~60 秒）
     python selftest_local.py --fast   # 跳过重模型加载（只查环境/服务/资产）
-    python selftest_local.py --e2e    # 额外测已启动的后端 :8000（需先起服务）
+    python selftest_local.py --e2e    # 额外测已启动的后端 :8020（需先起服务）
 
 退出码：0 = 没有 FAIL；1 = 至少一项 FAIL。
 SKIP 不算失败（例如后端没起时跳过 e2e），但会在汇总里单独计数。
@@ -351,13 +351,13 @@ def check_components(fast=False):
 # ================================================================ 5. 端到端
 def check_e2e():
     print("\n[5] 后端端到端")
-    base = _env("RAG_E2E_BASE", "http://127.0.0.1:8000").rstrip("/")
+    base = _env("RAG_E2E_BASE", "http://127.0.0.1:8020").rstrip("/")
 
     try:
         h = _http_json(f"{base}/health", timeout=5)
         rec("PASS", "/health", f"status={h.get('status')} inflight={h.get('inflight')}")
     except Exception as e:  # noqa: BLE001
-        rec("FAIL", "/health", f"{base} → {type(e).__name__}；后端没起？uvicorn main1:app --port 8000")
+        rec("FAIL", "/health", f"{base} → {type(e).__name__}；后端没起？python main1.py（默认 8020）")
         return
 
     try:
@@ -425,7 +425,7 @@ def check_e2e():
 def main():
     ap = argparse.ArgumentParser(description="本地 RAG 系统自检")
     ap.add_argument("--fast", action="store_true", help="跳过重模型加载")
-    ap.add_argument("--e2e", action="store_true", help="额外测已启动的后端 :8000")
+    ap.add_argument("--e2e", action="store_true", help="额外测已启动的后端 :8020")
     args = ap.parse_args()
 
     print("=" * 70)

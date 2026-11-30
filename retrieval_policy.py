@@ -10,7 +10,7 @@
 
 而这里编码的三条规则，每一条都对应一次线上事故：
 
-  1. `DEFAULT_RERANK_CANDIDATES = 10`
+  1. `DEFAULT_RERANK_WINDOW = 12`
      曾是 6。T019「加里奥为什么能吸收魔法」的 12 个候选里，含「禁魔石」的
      3 块在 RRF 里排下标 6/7/8，被截在门外，答案永远吐不出「禁魔石」。
 
@@ -26,14 +26,17 @@
 就是"把窗口改回 6 会立刻变红"的那一条。
 """
 
+import os
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 # ========== 策略常量（唯一的定义点，rag_agent 从这里取） ==========
 
-# rerank 窗口。别再往下调，理由见文件头第 1 条；上调只增加耗时（实测 8 与 10 的
-# top-5 完全一致，取 10 是给别的查询留余量）。
-DEFAULT_RERANK_CANDIDATES = 10
+# ⚠️ 历史：这里曾经有个 `DEFAULT_RERANK_CANDIDATES = 10`，配 `candidate_window()` /
+# `rerank_window()` 两个"按索引规模自适应放大窗口"的函数。那条规则从上线起一次
+# 都没触发过（候选数由 k 决定，跟库有多大无关），而且名字长得像"候选数"，实际
+# 掐的是"窗口"——.env 里那个 `RAG_RERANK_CANDIDATES=12` 就是这么一路误导下来的。
+# 2026-11-30 一并删除，只保留 `DEFAULT_RERANK_WINDOW` 一个定义点。
 
 # rerank 精排窗口（2026-11-25 恢复截断）。
 #
@@ -146,51 +149,65 @@ def candidate_slice(total: int, max_candidates: int) -> range:
     return range(min(total, max_candidates))
 
 
-def candidate_window(index_size: int, default: int = DEFAULT_RERANK_CANDIDATES) -> int:
-    """按索引规模决定 rerank 候选窗口（纯函数，可单测）。
+# 窗口覆盖值的环境变量名。
+#
+# 历史坑（2026-11-30 修）：这条配置原名 `RAG_RERANK_CANDIDATES`，名字里的
+# "CANDIDATES（候选数）"和它实际的作用（窗口 = 只精排前 N 块）完全不是一回事。
+# 加上当年还有个同名的 `candidate_window()` 死函数，排查时极易被带偏 —— 实验里
+# 改了代码不生效，就是因为 `.env` 用这个旧名把值钉住了。
+#
+# 现在主用 `RAG_RERANK_WINDOW`，旧名继续兼容（云端那份 .env 我不动，靠兼容活着），
+# 但旧名一旦被使用就在启动日志里喊一声，提醒该改了。
+ENV_WINDOW = "RAG_RERANK_WINDOW"
+ENV_WINDOW_LEGACY = "RAG_RERANK_CANDIDATES"
 
-    为什么不能用一个常量跑所有库
-    ────────────────────────
-    145 块时 10 够用（上面 T019 的教训是 6 不够）。但语料涨到 3000 块后，
-    正确块经常落在第 11–20 名：实测 v3 语料上「苏州瑞运物流的对接人是谁」，
-    20 个候选里正确那块排在第 12 位，被截在门外 → top1 只有 0.1096 →
-    低于门槛 → 判"检索落空"→ 拒答。**问题不在检索没找到，在窗口太小。**
 
-    代价是线性增加的重排耗时（每对约 0.3 s CPU），所以分档而不是一律放大：
-    生产规模（≤300 块）保持原值，行为完全不变。
+def env_window(environ=None) -> "Optional[str]":
+    """读窗口覆盖值。新名优先，旧名兜底，都没有返回 None。
+
+    这是**唯一**的读取入口：`rerank_budget`、`/health`、缓存 key 签名、启动日志
+    全部走它。以前这三处各读各的 `os.environ.get("RAG_RERANK_CANDIDATES")`，
+    改名时漏掉任何一处就是新的"改代码不生效"。
     """
-    if index_size <= 0:
-        return default
-    if index_size <= 300:
-        return default
-    if index_size <= 1000:
-        return max(default, 16)
-    return max(default, 24)
+    env = os.environ if environ is None else environ
+    for name in (ENV_WINDOW, ENV_WINDOW_LEGACY):
+        val = (env.get(name) or "").strip()
+        if val:
+            return val
+    return None
 
 
-def rerank_window(index_size: int, override=None,
-                  default: int = DEFAULT_RERANK_CANDIDATES) -> int:
-    """实际生效的窗口：环境变量只能**调大**，压不过规模下限。
+def window_source(environ=None) -> str:
+    """窗口取值来自哪里：新名 / 旧名 / 默认值。给启动日志用。"""
+    env = os.environ if environ is None else environ
+    if (env.get(ENV_WINDOW) or "").strip():
+        return ENV_WINDOW
+    if (env.get(ENV_WINDOW_LEGACY) or "").strip():
+        return f"{ENV_WINDOW_LEGACY}（旧名，建议改名）"
+    return "代码默认值"
 
-    `.env` 里写着 `RAG_RERANK_CANDIDATES=10`，而代码原来写的是
-    `env or candidate_window(...)` —— 环境变量永远为真，自适应窗口一次都没生效过。
-    切到 7,000 块语料后日志仍是 `rerank 候选截断: 20 → 10`：正确块落在第 11–20 名
-    时照样被截掉，"按规模放大窗口"这个修复等于白加。
 
-    所以这里把两者的关系定死：规模下限是**地板**，环境变量只能在上面加，
-    不能把它按回地板以下。要极端省算力时把 override 调大、把语料裁小，而不是
-    悄悄把窗口压窄——那种省法只会换来"检索命中却答不出来"。
+def effective_config(environ=None) -> Dict[str, object]:
+    """启动时该打出来的全部关键检索参数，口径与运行期完全一致。
+
+    「改了配置没反应」这类坑的根因永远是：实际生效值和代码里写的不是一回事，
+    而进程启动时不告诉任何人。这个函数就是让进程自己把答案喊出来。
     """
-    base = candidate_window(index_size, default)
-    if override is None or (isinstance(override, str) and not override.strip()):
-        return base
+    env = os.environ if environ is None else environ
+    override = env_window(env)
+    min_rel = (env.get("RAG_MIN_RELEVANT") or "").strip() or DEFAULT_MIN_RELEVANT
     try:
-        want = int(override)
+        min_rel = float(min_rel)
     except (TypeError, ValueError):
-        return base
-    if want <= 0:                      # 0/负数沿用"不截断"的旧语义 → 交回默认档
-        return base
-    return max(base, want)
+        min_rel = DEFAULT_MIN_RELEVANT
+    return {
+        "rerank_window": rerank_budget(10 ** 6, override),
+        "window_source": window_source(env),
+        "min_relevant": min_rel,
+        "top_k": TOP_K,
+        "keyword_boost": KEYWORD_BOOST,
+    }
+
 
 
 def rerank_budget(n_candidates: int, override=None) -> int:

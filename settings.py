@@ -118,8 +118,15 @@ DEEPSEEK_API_KEY = _env("DEEPSEEK_API_KEY")
 # ========== RAG 行为开关（与 rag_agent.py 里的读取保持一致） ==========
 # 检索相关性门槛：rerank 原始 top1 低于它就判"知识库无相关内容"（实测 OOD ≤0.05、正常题 ≥0.6）
 MIN_RELEVANT = _env_num("RAG_MIN_RELEVANT", 0.15)
-# rerank 窗口：太小会截掉高分块（曾经设 6 直接把 T019 答废），见 rag_agent 注释
-RERANK_CANDIDATES = _env_num("RAG_RERANK_CANDIDATES", 10, int)
+# rerank 窗口：只精排候选池的前 N 块，太小会截掉高分块（曾经设 6 直接把 T019 答废），
+# 见 rag_agent 里 rerank_budget 的来历。默认值与 retrieval_policy.DEFAULT_RERANK_WINDOW 对齐。
+# 2026-11-30 起主用 RAG_RERANK_WINDOW；旧名 RAG_RERANK_CANDIDATES（云端那份 .env 还在用）
+# 继续兼容，判断顺序与 retrieval_policy.env_window() 一致：新名优先。
+RERANK_WINDOW = _env_num(
+    "RAG_RERANK_WINDOW",
+    _env_num("RAG_RERANK_CANDIDATES", 12, int),
+    int,
+)
 # 完整性兜底总开关（answer_guard.py）
 ANSWER_GUARD = _env_flag("RAG_ANSWER_GUARD", True)
 # 请求级耗时日志（obs.py）
@@ -153,7 +160,7 @@ def describe() -> dict:
         "ollama": OLLAMA_BASE_URL,
         "deepseek_key_set": bool(DEEPSEEK_API_KEY),
         "min_relevant": MIN_RELEVANT,
-        "rerank_candidates": RERANK_CANDIDATES,
+        "rerank_window": RERANK_WINDOW,
         "answer_guard": ANSWER_GUARD,
         "trace_log": TRACE_LOG,
     }

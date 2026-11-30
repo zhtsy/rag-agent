@@ -25,6 +25,8 @@ import time
 from collections import OrderedDict
 from typing import Any, Dict, Optional, Tuple
 
+import retrieval_policy as _rp
+
 DEFAULT_TTL = 300      # 秒。知识库更新后最多 5 分钟内自愈。
 DEFAULT_MAXSIZE = 256  # 条。单条结果是几个文本块，256 条约几 MB。
 
@@ -55,7 +57,9 @@ def _env_signature() -> str:
     return "|".join(
         [
             os.environ.get("RAG_MIN_RELEVANT", ""),
-            os.environ.get("RAG_RERANK_CANDIDATES", ""),
+            # 走统一入口，新名/旧名都算进来：改名当天缓存自动失效，
+            # 不会拿着旧窗口下的结果冒充新配置。
+            _rp.env_window() or "",
         ]
     )
 

@@ -186,8 +186,10 @@ KB_INFO = {"dir": os.path.basename(_CHROMA_DIR.rstrip(os.sep)),
            # /health 与日志互相矛盾：日志说"截断 18 → 12"，health 说没截断。
            # 这里直接问 rerank_budget 要答案，不另写一份解析逻辑 —— 两处口径
            # 不一致是这个仓库反复踩过的坑（candidate_window 就是这么废掉的）。
+           # 2026-11-30：读取入口也统一到 `_rp.env_window()`（新名 RAG_RERANK_WINDOW
+           # 优先、旧名兼容），改名时只改这一处，不会再漏。
            "rerank_window": _rp.rerank_budget(
-               10 ** 6, os.environ.get("RAG_RERANK_CANDIDATES"))}
+               10 ** 6, _rp.env_window())}
 retriever = vectorstore.as_retriever(search_kwargs={"k": 10})
 
 # 强制重排模型在 CPU 上运行，把宝贵的显存全留给 Qwen
@@ -1023,7 +1025,7 @@ def _search_knowledge_base_impl(query: str = "", original_query: str = "") -> st
         # 候选数由 k 决定，跟库有多大无关 —— 31,856 块的库里一次查询仍然只有
         # BM25 的 k + 向量的 k，那条规则从上线起一次都没触发过。
         max_candidates = _rp.rerank_budget(
-            len(docs), os.environ.get("RAG_RERANK_CANDIDATES")
+            len(docs), _rp.env_window()
         )
         keep = _rp.candidate_slice(len(docs), max_candidates)
         if len(keep) < len(docs):

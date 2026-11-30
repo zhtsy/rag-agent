@@ -38,7 +38,7 @@ backend 挤爆的（OOM）。
     python3 eval_system.py                          # 跑默认两个测试集
     python3 eval_system.py --cases test_cases2.json
     python3 eval_system.py --limit 5 --sleep 1      # 先抽 5 条试水
-    python3 eval_system.py --base http://127.0.0.1:8000
+    python3 eval_system.py --base http://127.0.0.1:8020
     python3 eval_system.py --cases test_cases2.json --layer-report layer.md
 """
 
@@ -168,7 +168,7 @@ def load_cases(paths):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="RAG 离线批量评测（HTTP 版）")
-    ap.add_argument("--base", default="http://127.0.0.1:8000", help="后端地址")
+    ap.add_argument("--base", default="http://127.0.0.1:8020", help="后端地址")
     ap.add_argument("--cases", nargs="+", default=DEFAULT_CASES, help="测试集 JSON，可多个")
     ap.add_argument("--out", default="eval_report.json", help="报告输出路径")
     ap.add_argument("--limit", type=int, default=0, help="最多跑多少条（0=全部）")
