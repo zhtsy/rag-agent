@@ -70,6 +70,8 @@ _EXT_RE = re.compile(r"\.(pdf|md|txt|docx|png|jpg)$", re.I)
 _HASH_TAIL_RE = re.compile(r"_[0-9a-f]{16,}$", re.I)
 _DATE_TAIL_RE = re.compile(r"_(\d{8})$")
 _BOOK_TITLE_RE = re.compile(r"《([^》]{2,40})》")
+# 「印发/转发/通知」载体文件：本身是司法解释，不是谁的实施细则
+_PRINTING_RE = re.compile(r"印发|转发|通知")
 _ORDINAL_RE = re.compile(r"[（(]([一二三四五六七八九十百]+|\d{1,3})[）)]\s*$")
 _NUM_CN = {"1": "一", "2": "二", "3": "三", "4": "四", "5": "五",
            "6": "六", "7": "七", "8": "八", "9": "九", "10": "十"}
@@ -174,6 +176,12 @@ def parent_law(name: str, known_stems: Iterable[str] = (), self_stem: str = "") 
 
     n = name or ""
     own = self_stem or law_stem(n)
+    # 「印发 / 转发 / 通知」这类文件是**载体**，不是派生文件：
+    # `最高人民法院关于印发《马原副院长…讲话》的通知` 里的《》指的是它自己
+    # 要印发的内容，不是它的母法。不排除的话会造出「库里没有《马原副院长讲话》」
+    # 这种荒谬声明（实测 5 条）。
+    if _PRINTING_RE.search(n):
+        return ""
     for ref in _BOOK_TITLE_RE.findall(n):
         cand = law_stem(ref)
         if cand and cand != own:

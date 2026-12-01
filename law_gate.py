@@ -34,6 +34,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -139,9 +140,17 @@ class KbMetaIndex:
     def lookup(self, name: str) -> List[str]:
         """这个名字命中了哪些文件。
 
-        与旧判据保持一致的三档：精确 → 以名字开头（实施条例）→ 名字以文件开头
-        （用户写了更细的编名）。**仍然是「宁可放过」**：说"有"只是去检索，
-        说"没有"就是直接拒答，两种错的代价不对称。
+        三档，逐步放宽：精确 → 以名字开头（实施条例）→ **双向包含**。
+
+        第三档是回归修回来的：上一版只有前缀两档，比它要替代的
+        `law_scope.missing_laws`（双向包含）更严，于是「最高人民法院关于适用
+        民法典合同编通则若干问题的解释」被 `bare_law_names` 抽成
+        「人民法院关于适用民法典合同编通则」后，既不是任何库内 stem 的前缀、
+        也没有任何 stem 是它的前缀 → 判「未收录」直接拒答，而这份文件就在库里。
+        旧逻辑放行、新逻辑拒答，属于重构引入的回归。
+
+        只管**存在性**（有/没有），不管**范围收敛**——后者仍用双向前缀，
+        否则「民法典」会把 16 份司法解释全圈进检索范围。
         """
         stem = law_scope.law_stem(name)
         if not stem:
@@ -152,7 +161,27 @@ class KbMetaIndex:
         for s, fs in self.by_stem.items():
             if s.startswith(stem) or stem.startswith(s):
                 hits.extend(fs)
+        if hits:
+            return hits
+        # 第三档：双向包含。名字被抽残（少了「最高」、多了「若干问题的」）时靠它兜。
+        for s, fs in self.by_stem.items():
+            if stem and (stem in s or s in stem):
+                hits.extend(fs)
         return hits
+
+    def self_hit(self, name: str) -> bool:
+        """这份文件**自己**就在库里（stem 完全相等），与它是不是母法无关。
+
+        派生文件 / 司法解释 / 修正决定的 `doc_type` 都不是母法类型，
+        拿 `mother_files()` 判会把它们判成「只有子法、没有本体」，
+        于是「问《传染病防治法实施办法》」会得到「知识库未收录《传染病防治法
+        实施办法》」——而它就在库里，96 块。这是纯粹的类型误用。
+        """
+        stem = law_scope.law_stem(name)
+        if not stem:
+            return False
+        return any(law_scope.law_stem(kb_meta.base_name(f)) == stem
+                   for f in self.lookup(name))
 
     def mother_files(self, name: str) -> List[str]:
         """这个名字对应**母法级**文件（法律/行政法规/规章）。"""
@@ -180,15 +209,50 @@ def decide(query: str, raw_query: str = "", index: Optional[KbMetaIndex] = None)
         return Decision(kind=OUTSIDE, jurisdiction=label, names=[label])
 
     # ② 点名的法在不在
-    names = law_scope.mentioned_laws(q) or law_scope.mentioned_laws(raw)
+    explicit = law_scope.mentioned_laws(q) or law_scope.mentioned_laws(raw)
+    names = list(explicit)
     bare = law_scope.bare_law_names(q)
     if not bare and raw and raw != q:
         bare = law_scope.bare_law_names(raw)
     for n in bare:
+        # 书名号是显式指称，裸词在它内部切出来的都是碎片：
+        # 「《传染病防治法实施办法》」还会被裸词扫出「传染病防治法」「实施办法」，
+        # 前者会额外报一条「库里没有传染病防治法」，全是噪声。
+        if any(n != e and n in e for e in explicit):
+            continue
         if n not in names:
             names.append(n)
     if not names:
         return Decision()
+    # 已经被「本体在库」覆盖的名字一并剔除（同上，避免长名放行、短名报缺）
+    known = [n for n in names if index.self_hit(n)]
+    if known:
+        names = [n for n in names
+                 if n in known or not any(n != k and n in k for k in known)]
+    if not names:
+        return Decision()
+
+    # 用户点名的是母法的**配套文件**，而那份配套文件就在库
+    # →「缺母法本体」不成立，不该报。
+    # 例：「《公司法》司法解释（三）」抽出的显式法名是「公司法」，
+    # 若只看 mother_files 会报「库里没有《公司法》」——但用户要的是解释（三），
+    # 它在库。判据交给 derived_requests：序号/后缀能在库里对上就算满足。
+    satisfied: set = set()
+    for want in law_scope.derived_requests(raw or q):
+        parent = law_scope.law_stem(want.get("parent") or "")
+        if not parent:
+            continue
+        kids = index.derived_children(parent)
+        if not kids:
+            continue
+        ordv = want.get("ordinal") or ""
+        if ordv:
+            if any(k.get("ordinal") == ordv for k in kids):
+                satisfied.add(parent)
+        else:
+            suffix = want.get("suffix") or ""
+            if suffix and any(suffix in k["file"] for k in kids):
+                satisfied.add(parent)
 
     missing: List[str] = []
     gaps: List[dict] = []
@@ -196,6 +260,13 @@ def decide(query: str, raw_query: str = "", index: Optional[KbMetaIndex] = None)
         hits = index.lookup(n)
         if not hits:
             missing.append(n)
+            continue
+        # 这个名字本身就在库（问的就是那份文件）→ 直接放行。
+        # 必须在 mother_files 之前判：`传染病防治法实施办法` 是派生文件，
+        # doc_type 不属于母法类型，mother_files 恒为空，会被误判成「缺本体」。
+        if index.self_hit(n):
+            continue
+        if law_scope.law_stem(n) in satisfied:
             continue
         # 命中了，但只有子法：库里没有这部法本身，只有它的实施条例/细则
         if not index.mother_files(n):
@@ -268,6 +339,30 @@ def declare(query: str, raw_query: str = "", index: Optional[KbMetaIndex] = None
                   "不要把母法条文说成是那份文件的规定。"
             )
     return "\n\n".join(parts) + "\n\n"
+
+
+def banner(query: str, raw_query: str = "", index: Optional[KbMetaIndex] = None) -> str:
+    """面向用户的**一句话**缺料声明，不含给模型的指令。
+
+    为什么单独有一个函数：`declare()` 的文本是给模型看的（含"必须写明…"这类
+    要求），直接推给用户很奇怪；而只靠模型复述又不稳——实测 D06 问《企业所得税
+    法实施细则》，gap note 确实进了上下文，7B 仍然直接说"根据《企业所得税法实施
+    条例》"就答了，声明一个字都没出现。
+
+    所以声明改成**确定性前置**：生成之前由代码把这一句推给前端，再让模型续写
+    正文。模型复述是加分项，不复述也不影响用户看到。
+    """
+    text = declare(query, raw_query, index)
+    if not text:
+        return ""
+    names: List[str] = []
+    for n in re.findall(r"【知识库未收录：([^】]+)】", text):
+        n = (n or "").strip()
+        if n and n not in names:
+            names.append(n)
+    if not names:
+        return ""
+    return f"【知识库未收录：{'、'.join(names)}】以下内容来自知识库中的配套/相近条文。\n\n"
 
 
 def _dedup(gaps: List[dict]) -> List[dict]:

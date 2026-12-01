@@ -2596,8 +2596,23 @@ async def agent_node(state: AgentState, config: RunnableConfig = None):
     pushed_chars = 0
     first_token_at = None
 
-    # 生成阶段单独计时：它和"检索 + rerank"是两种完全不同的瓶颈
-    # （一个吃 CPU、一个吃网络/服务端），混在 agent 总耗时里就分不清该优化谁。
+    # 缺料声明改成**确定性前置**（2026-12-01）。
+    # 以前只把 `【知识库未收录：X】…` 拼在证据文本里，指望模型复述；实测 D06
+    # 问《企业所得税法实施细则》时 gap note 确实进了上下文，7B 仍然直接说
+    # 「根据《企业所得税法实施条例》」就答了，声明一个字没出现——提示词是概率，
+    # 概率会失效。现在由代码先把这一句推给前端，模型再续写正文：
+    # 用户 100% 看得到，模型复述与否只影响是否重复。
+    _gap_banner = ""
+    if _GATE_ON and already_retrieved:
+        try:
+            _gap_banner = _law_gate.banner(last_user_msg, last_user_msg, _meta_index())
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"⚠️ 缺料声明生成失败（忽略）: {e}")
+        if _gap_banner:
+            _push_token(thread_id, _gap_banner)
+            pushed_chars += len(_gap_banner)
+            logger.warning(f"📄 缺料声明已前置推送：{_gap_banner.strip()[:52]}")
+
     _llm_t0 = time.perf_counter()
     async for chunk in local_llm_stream.astream([system_prompt] + prompt_messages):
         if chunk is None:
@@ -2638,6 +2653,11 @@ async def agent_node(state: AgentState, config: RunnableConfig = None):
         merged = AIMessageChunk(content="")
 
     content = _chunk_text(merged)
+
+    # 前置推给前端的声明也要进最终答案，否则落库/回放/评测看到的文本
+    # 与用户实际看到的对不上（同一轮两个版本，排查时非常误导）。
+    if _gap_banner and _gap_banner.strip() not in content:
+        content = _gap_banner + content
 
     # 极端情况：模型还是把"工具调用"写成了正文（没工具可绑时偶发）→ 还原并去检索
     if content.strip() and not already_retrieved:
