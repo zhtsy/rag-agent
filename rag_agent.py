@@ -68,6 +68,7 @@ import obs as _obs
 import retrieval_policy as _rp
 # 「问的法在不在库里」：纯字符串判定，与索引/模型无关（见 law_scope.py 顶部）
 import law_scope as _law_scope
+import law_gate as _law_gate   # 统一门禁：域外 / 未收录 / 派生缺口，判据走库内元数据
 # 检索结果缓存：缓的是"检索到的证据"，不是答案——见 retrieval_cache.py 顶部
 import retrieval_cache as _retrieval_cache
 
@@ -392,6 +393,13 @@ _EXACT_ARTICLE_MAX_CHUNKS = 8
 
 _SOURCE_FILES_CACHE: Optional[List[str]] = None
 _LAW_STEMS_CACHE: Optional[List[str]] = None
+_META_INDEX_CACHE = None
+
+# 法名门禁总开关。存在的理由只有一个：**消融**。
+# 三道闸（域外/未收录/派生缺口）现在是一条路径，要说清它值多少，就得能整体关掉
+# 跑一遍——`RAG_LAW_GATE=0` 时 decide() 返回 ok、declare() 返回空，
+# 等价于「所有闸都不存在」，其余链路完全不变。
+_GATE_ON: bool = (os.environ.get("RAG_LAW_GATE", "1") or "1").strip() not in ("0", "false", "off")
 
 
 def _no_table_mode() -> bool:
@@ -473,6 +481,26 @@ def _all_source_files() -> List[str]:
         except Exception:
             _SOURCE_FILES_CACHE = []
     return _SOURCE_FILES_CACHE
+
+
+def _meta_index():
+    """库内文件的结构化索引（懒加载一次）。`RAG_LAW_GATE=0` 时返回 None。
+
+    只用文件名清单现场派生，**不读回填的元数据字段**——判断一件事是否成立，
+    不应该依赖一次可选的迁移是否成功跑过。回填的字段是给检索过滤和外部查询用的，
+    两张视图必须能独立成立（否则回填漏了一批文件，闸门就静默失效）。
+    """
+    global _META_INDEX_CACHE
+    if not _GATE_ON:
+        return None
+    if _META_INDEX_CACHE is None:
+        try:
+            _META_INDEX_CACHE = _law_gate.KbMetaIndex.from_source_files(_all_source_files())
+            logger.info("🚦 法名门禁索引就绪：" + _law_gate.kb_meta.summarize(_META_INDEX_CACHE.rows))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"⚠️ 法名门禁索引构建失败（本次放行全部问题）: {e}")
+            _META_INDEX_CACHE = _law_gate.KbMetaIndex({})
+    return _META_INDEX_CACHE
 
 
 def _order_article_chunks(docs: List[Document], needle: str) -> List[Document]:
@@ -918,36 +946,28 @@ def _search_knowledge_base_impl(query: str = "", original_query: str = "") -> st
                 parts = body + ref_body + ([fact_block] if fact_block else [])
             return "\n\n---\n\n".join(parts)
 
-        # 问的是域外法本身 → 库里只有中国大陆法规，直接说清。
+        # 一次判定：问的是不是这个库覆盖的法 / 库里有没有这部法。
         #
-        # 放在 missing_laws 之前，因为后者只认书名号：「香港利得税标准税率是多少」
-        # 不带书名号，名字闸根本不触发，分数闸也拦不住（实测 top1 0.0491 是运气好，
-        # 换成「美国专利法」这种同主题的，分数会直接上 0.9）。
-        # 这一层只兜「域外」一类，盖不住「境内但没收录」——那类见 assess 那段注释。
-        outside = _law_scope.outside_jurisdiction(raw_query or search_query)
-        if outside:
+        # 2026-12-01 收敛：原来这里是两段各自成篇的判据（域外词表 70 行、
+        # 法名两套抽取 + 516 次 any 扫描），现在合并成 `law_gate.decide()`，
+        # 判据从「查询时用字符串猜」改成「查库内元数据」。
+        #
+        # 为什么必须在检索之前：等到检索返回结果再判断就晚了。别的法里只要出现
+        # 「计量」两个字就足以过相关性门槛（实测 P03 拿到 5 块《招标投标法》），
+        # 有来源、有分数、但不是问的那部法——这种错用户看不出来。
+        _decision = (_law_gate.decide(search_query, raw_query or "", _meta_index())
+                     if _GATE_ON else _law_gate.Decision())
+        if _decision.kind == _law_gate.OUTSIDE:
+            outside = _decision.jurisdiction
             logger.info(f"🌏 域外法域：{outside}（知识库仅收录中国大陆法规）")
             _obs.current().note(route="out_of_jurisdiction", candidates=0, top1=0.0, chunks=0)
             return (
                 f"本知识库仅收录中国大陆法律法规，未收录{outside}的相关法规，"
                 f"无法就这一问题给出有出处的回答。"
             )
-
-        # 点名了《某法》，而库里一篇都没有 → 直接如实拒答。
-        # 这一步必须放在检索之前：等到检索返回结果再判断就晚了，
-        # 别的法里只要出现"计量"两个字就足以过相关性门槛（实测 P03 就是这样
-        # 拿到 5 块《招标投标法》的）——有来源、有分数、但不是问的那部法，
-        # 这种错用户看不出来。
-        missing = _law_scope.missing_laws(search_query, _all_source_files())
-        # 没写书名号的法名走同一条闸。中文里「计量法第三十六条」本来就是完整指称，
-        # 只认《》等于把最常见的问法漏在闸外，只能靠检索分数兜——而近名法
-        # （库里只有母法、用户问实施条例/法本身）的分数能到 0.99，兜不住。
-        # 只在上面没判出结果时才补判，避免两套入口给出不一致的结论。
-        if not missing:
-            missing = _law_scope.missing_bare_laws(search_query, _all_source_files())
-        if missing:
-            names = "、".join("《%s》" % n for n in missing)
-            logger.info(f"📕 未收录点名法: {missing}")
+        if _decision.kind == _law_gate.ABSENT:
+            names = "、".join("《%s》" % n for n in _decision.names)
+            logger.info(f"📕 未收录点名法: {_decision.names}")
             _obs.current().note(route="law_absent", candidates=0, top1=0.0, chunks=0)
             return f"知识库中没有收录{names}，无法引用条文回答。"
 
@@ -1191,27 +1211,24 @@ def _search_knowledge_base_impl(query: str = "", original_query: str = "") -> st
         )
 
         # 派生文件缺口：用户问的是「X 实施条例 / 实施细则 / 司法解释（五）」，
-        # 库里只有母法 X。判定在 law_scope.derived_gap，这里只负责把话说清楚。
+        # 库里只有母法 X —— 或者反过来，库里只有实施条例、没有 X 本身。
         #
-        # 为什么不能闷声拿母法作答（40 条 OOD 实测）：10 条近名法题里 9 条走了这条路，
-        # top1 分数 0.86~0.9998，相关性门槛完全无能为力——它检索得又准又稳，
-        # 只是答的不是用户问的那份文件。最坏的一条是「《公司法》司法解释（五）」，
-        # 库里只有二三四，模型直接编出了（五）的内容。
-        # 也不拒答：母法条文对用户仍然有用，因为「没有细则」就不说「法怎么规定」更糟。
+        # 判定收敛到 `law_gate.declare()`（按 parent_law + doc_type + 序号分组），
+        # 这里只负责把声明贴到证据前面。**不拒答**：母法条文对用户仍然有用，
+        # 「没有细则所以什么都不说」比「说了但不是那份文件」更糟。
+        #
+        # 为什么这条不能靠相关性门槛兜（40 条 OOD 实测）：10 条近名法题里 9 条走
+        # 这条路，top1 分数 0.86~0.9998——检索得又准又稳，只是答的不是问的那份文件。
         _gap_note = ""
         try:
-            _gaps = _law_scope.derived_gap(original_query or query, _all_source_files())
-            if _gaps:
-                _names = "、".join(f"《{u}》" for u, _ in _gaps)
-                _parents = "、".join(
-                    f"《{re.split(r'[_0-9]', _law_scope.law_stem(f))[0]}》" for _, f in _gaps
-                )
-                _gap_note = (
-                    f"【知识库未收录：{_names}】以下是母法 {_parents} 的相关条文。"
-                    f"两份文件的条文并不相同，回答时必须明确说明「知识库未收录你要的那份，"
-                    f"以下是对应母法的规定」，不要把母法条文说成是那份文件的规定。\n\n"
-                )
-                logger.warning(f"📄 派生文件缺口：{_names} → 用母法 {_parents}（已要求声明）")
+            if _GATE_ON:
+                # ⚠️ 只传**原话**。declare 的判定对象是用户写了什么文件名，
+                # 而查询改写会把「实施细则」改写成「实施条例」（实测 OOD-D06
+                # 就是这么漏的：库里只有《企业所得税法实施条例》，用户问的是
+                # 《企业所得税法实施细则》，声明没触发，答案直接拿条例冒充细则）。
+                _gap_note = _law_gate.declare(original_query or query, "", _meta_index())
+                if _gap_note:
+                    logger.warning(f"📄 派生文件缺口（law_gate）：{_gap_note.splitlines()[0][:80]}")
         except Exception as e:  # noqa: BLE001
             logger.warning(f"⚠️ 派生文件缺口判定失败（忽略）: {e}")
 
@@ -2386,6 +2403,31 @@ async def agent_node(state: AgentState, config: RunnableConfig = None):
                 AIMessage(content="", tool_calls=[_forge_list_call(last_user_msg)])
             ]}
 
+        # 0.95 确定性前置闸：域外 / 未收录，不必等模型决定查不查。
+        #
+        # 实测（2026-12-01）：问「香港利得税的标准税率是多少」，7B 自决
+        # need_tool=false，**一次检索都没发生**，域外闸根本没机会执行。那次侥幸答成
+        # 「无法从知识库中找到 + 建议查询最新的香港税务条例」，但同一路径换个问法
+        # 它就会凭记忆给出 16.5%，而 status 仍然是 answered——用户看不出来。
+        #
+        # 结论与「模型想不想查库」无关的判断，就不该排在模型决策之后。
+        # 这里只做两件事：库里没有这个法域、点名的法一篇都没有。都是纯字符串判定，
+        # 不加载模型、不查向量，微秒级；误判的代价见 law_gate 文件头。
+        if _GATE_ON:
+            _pre = _law_gate.decide(last_user_msg, last_user_msg, _meta_index())
+            if _pre.blocks:
+                if _pre.kind == _law_gate.OUTSIDE:
+                    _ref = (f"本知识库仅收录中国大陆法律法规，未收录{_pre.jurisdiction}的相关法规，"
+                            f"无法就这一问题给出有出处的回答。")
+                    logger.info(f"🛑 前置闸：域外 {_pre.jurisdiction}，不检索直接拒答")
+                else:
+                    _ref = ("知识库中没有收录"
+                            + "、".join(f"《{n}》" for n in _pre.names)
+                            + "，无法引用条文回答。")
+                    logger.info(f"🛑 前置闸：未收录 {_pre.names}，不检索直接拒答")
+                _push_token(thread_id, _ref)
+                return {"messages": [AIMessage(content=_ref)]}
+
         entities = list(current_entities)
         use_memory = False
         if not entities and _has_pronoun(last_user_msg) and prev_entities:
@@ -2413,7 +2455,7 @@ async def agent_node(state: AgentState, config: RunnableConfig = None):
         # 裸写法才是常态。实测后果：问「信托法…」，模型自决 need_tool=false，
         # 一次检索都没发生，直接凭记忆编了「忠实义务／诚信义务／勤勉义务」，
         # 外部看 status=ungrounded、sources 空，但用户拿到的是一段很像样的假答案。
-        # 强制检索之后，检索层里的 missing_bare_laws 会把它判成「库里没有」并如实拒答。
+        # 强制检索之后，检索层的 law_gate 会把它判成「库里没有」并如实拒答。
         if not entities:
             bare = _law_scope.bare_law_names(last_user_msg)
             if bare:

@@ -121,6 +121,44 @@ def _derived_names(query: str) -> List[str]:
     return list(dict.fromkeys(out))
 
 
+_NUM_CN = {"1": "一", "2": "二", "3": "三", "4": "四", "5": "五",
+           "6": "六", "7": "七", "8": "八", "9": "九", "10": "十", "11": "十一",
+           "12": "十二", "13": "十三", "14": "十四", "15": "十五"}
+
+
+def derived_requests(query: str) -> List[dict]:
+    """问句里点名的**派生文件**请求，拆成结构化字段。
+
+    返回 `[{name, core, suffix, ordinal, parent}]`：
+      · `name`  用户原话写法（话术要用）
+      · `core`  去掉序号后的完整名（`公司法司法解释`）
+      · `suffix`命中的派生后缀（`司法解释` / `实施条例` / `实施细则` / 空）
+      · `ordinal`尾部序号（`五` / 空）
+      · `parent` 母法 stem（`公司法`）
+
+    这是 `derived_gap` 里那段「剥序号 → 剥后缀 → 取母法」的抽取部分，
+    单独拿出来给 `law_gate` 用：判断换成查元数据，抽取逻辑仍然只此一份。
+    """
+    out: List[dict] = []
+    for name in _derived_names(query):
+        stem = law_stem(name)
+        if not stem:
+            continue
+        m = _ORDINAL_TAIL.search(stem)
+        raw_ord = re.sub(r"[（()）]", "", m.group(0)) if m else ""
+        ordinal = _NUM_CN.get(raw_ord, raw_ord)
+        core = _ORDINAL_TAIL.sub("", stem)
+        suffix = next((s for s in _DERIVED_SUFFIXES if core.endswith(s)), "")
+        if not suffix and not ordinal:
+            continue
+        parent = core[: -len(suffix)] if suffix else core
+        item = {"name": name, "core": core, "suffix": suffix,
+                "ordinal": ordinal, "parent": parent}
+        if item not in out:
+            out.append(item)
+    return out
+
+
 def derived_gap(query: str, source_files: Iterable[str]):
     """用户点名的是一份**派生文件**，而库里只有它的母法。
 
@@ -299,8 +337,19 @@ _LEGAL_WORDS = (
 )
 
 
-def outside_jurisdiction(query: str) -> str:
-    """问的是不是「域外法本身」。返回规范化后的标识，空串表示不拦。
+# 法域代码：判「库里有没有这个法域」要用代码，不能用中文名。
+# 库里只有 CN，所以任何非 CN 代码都会在 index.jurisdictions 里查不到。
+_JURISDICTION_CODE = {
+    "香港": "HK", "澳门": "MO", "台湾": "TW",
+    "欧盟": "EU", "美国": "US", "英国": "UK", "日本": "JP", "韩国": "KR",
+    "新加坡": "SG", "加拿大": "CA", "澳大利亚": "AU", "德国": "DE",
+    "法国": "FR", "俄罗斯": "RU", "印度": "IN",
+    "GDPR": "EU", "通用数据保护条例": "EU",
+}
+
+
+def detect_jurisdiction(query: str):
+    """问句点名的是哪个法域。返回 `(代码, 规范化中文名)`，空串表示没点名。
 
     判据（四条同时成立）：
       ① 出现域外标识；
@@ -311,29 +360,42 @@ def outside_jurisdiction(query: str) -> str:
     第 ④ 条是实测补上的：只判位置会把「这家公司在美国上市，公告里的关联交易
     怎么披露」判成域外问题——它问的是境内信息披露义务，库里答得出来。
 
-    只做一件事：把「库里根本没有这个法域」说清楚，不判断具体条文有没有。
+    第 ④ 条不能省。索引有了 `jurisdiction` 字段之后，「库里有没有这个法域」
+    变成一次集合查询，但**「这句话是不是在问那个法域的法」仍然只能在查询侧判**——
+    元数据替代不了这一步，别以为加了字段就能删词表。
     """
     q = query or ""
     if not q.strip():
-        return ""
+        return "", ""
     hit, pos = "", -1
     for m in _OUTSIDE_MARKERS:
         i = q.find(m)
         if i >= 0 and (pos < 0 or i < pos):
             hit, pos = m, i
     if not hit:
-        return ""
+        return "", ""
     # 前半段：标识必须早于问句长度的 60%（短问句基本都满足）
     if pos > max(12, int(len(q) * 0.6)):
-        return ""
+        return "", ""
     if any(d in q for d in _DOMESTIC_MARKERS):
-        return ""
+        return "", ""
     # 邻近得有法律词才叫「问域外法」。GDPR / 通用数据保护条例 本身就是法名，豁免。
     if hit not in ("GDPR", "通用数据保护条例"):
         window = q[max(0, pos - 4): pos + len(hit) + 6]
         if not any(w in window for w in _LEGAL_WORDS):
-            return ""
-    return _CANON.get(hit, hit)
+            return "", ""
+    code = _JURISDICTION_CODE.get(hit, "")
+    return code, _CANON.get(hit, hit)
+
+
+def outside_jurisdiction(query: str) -> str:
+    """问的是不是「域外法本身」。返回规范化后的标识，空串表示不拦。
+
+    只做一件事：把「库里根本没有这个法域」说清楚，不判断具体条文有没有。
+    识别逻辑在 `detect_jurisdiction`，这里只是保留旧签名（云端还是旧索引，
+    `law_gate` 走 fallback 时要能直接调）。
+    """
+    return detect_jurisdiction(query)[1]
 
 
 # ----------------------------------------------------------------------
