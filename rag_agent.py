@@ -30,6 +30,7 @@ import re
 import threading
 import time
 import uuid
+import contextvars
 import jieba
 import torch
 from typing import TypedDict, Annotated, Sequence, AsyncGenerator, Dict, List, Optional
@@ -242,17 +243,29 @@ _TOKEN_BUS: Dict[str, "asyncio.Queue"] = {}
 _STREAM_END = object()
 
 
+_TOKEN_DROPS = [0]          # 推送失败/队列满的累计次数（以前是静默 pass）
+
+
 def _push_token(thread_id: str, text: str) -> None:
-    """把一段干净文本推给当前会话的流式队列（没有消费者时静默丢弃）"""
-    if not text:
+    """把一段干净文本推给当前会话的流式队列（没有消费者时静默丢弃）。"""
+    if not text or not thread_id:
+        # thread_id 为空时绝不能写入：那会把多个请求的 token 混进同一个队列，
+        # 表现为「答案串台」，比丢 token 严重得多。
         return
     q = _TOKEN_BUS.get(thread_id)
     if q is None:
         return
     try:
         q.put_nowait(text)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as e:  # noqa: BLE001
+        # 以前这里是 pass：队列满/异常时 token 静默丢失，用户看到答案缺字，
+        # 日志里一个字都没有，排查时只能猜。现在至少留下次数与首条现场。
+        _TOKEN_DROPS[0] += 1
+        if _TOKEN_DROPS[0] == 1 or _TOKEN_DROPS[0] % 50 == 0:
+            logger.warning(
+                f"⚠️ token 推送失败（累计 {_TOKEN_DROPS[0]} 次，"
+                f"会话 {thread_id[:8]}）: {type(e).__name__}: {e}"
+            )
 
 # 只有检索类工具才需要 original_query
 SEARCH_TOOLS = {"search_knowledge_base"}
@@ -1731,14 +1744,37 @@ async def _judge_topic_llm(prev_q: str, cur_q: str) -> Optional[str]:
     return _tg.parse_topic(getattr(resp, "content", "") or "")
 
 
+_ORPHAN_TID: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
+    "orphan_tid", default=None
+)
+_ORPHAN_HITS = [0]          # 缺失次数：正常路径应为 0，能直接看出配置是否漏传
+
+
 def _thread_id_of(config) -> str:
-    """从 LangGraph 传入的复杂配置字典中，安全地提取当前对话的会话 ID（thread_id），如果出现任何异常或缺失，永远兜底返回默认值 "default" """
+    """从 LangGraph 的 config 里取 thread_id。
+
+    取不到时**不再兜底成 "default"**：那会让所有异常请求共享同一个会话键，
+    上下文互相污染（A 的问题出现在 B 的答案里），而且日志上完全看不出来。
+    现在的兜底是「本次请求内唯一的孤立会话」——同一请求多次调用返回同一个 id
+    （摘要缓存 / token 队列要靠它对齐），不同请求绝不共享。
+    """
     try:
         if isinstance(config, dict):
-            return config.get("configurable", {}).get("thread_id", "default") or "default"
+            tid = (config.get("configurable") or {}).get("thread_id")
+            if tid:
+                return str(tid)
     except Exception:  # noqa: BLE001
         pass
-    return "default"
+    tid = _ORPHAN_TID.get()
+    if not tid:
+        tid = f"orphan-{uuid.uuid4().hex[:12]}"
+        _ORPHAN_TID.set(tid)
+        _ORPHAN_HITS[0] += 1
+        logger.error(
+            f"🧵 thread_id 缺失，本次请求退化为孤立会话 {tid}"
+            f"（进程内已发生 {_ORPHAN_HITS[0]} 次，正常路径不应出现）"
+        )
+    return tid
 
 
 # ---- 滚动摘要：把滑出窗口的旧轮次压成一段 ----
@@ -2069,7 +2105,20 @@ async def _run_tool_decision(prompt_messages: List[BaseMessage], last_user_msg: 
                 [SystemMessage(content=SYSTEM_PROMPT_DECIDE)] + prompt_messages
             )
     except Exception as e:  # noqa: BLE001
-        logger.error(f"❌ 工具决策阶段失败，直接进入流式回答: {e}")
+        # 原行为是 return None → 上游当成「模型决定不查」→ 直接生成答案。
+        # 后果是本该查库的题不查就答，凭参数记忆编，外部只看到 status=ungrounded。
+        # 决策阶段异常说明模型/网络出了问题，这时唯一安全的动作是**确定性去查**：
+        # 查不到会走「未在知识库中找到」，比编一个答案强。
+        # 非法律类问题（纯算术、闲聊）保持原样，避免把 calculate 挤掉。
+        if _dg.looks_legal(last_user_msg):
+            logger.error(
+                f"❌ 工具决策失败，改为确定性强制检索（原行为是不查就答）: {e}"
+            )
+            return AIMessage(
+                content="",
+                tool_calls=[_forge_tool_call(last_user_msg, last_user_msg)],
+            )
+        logger.error(f"❌ 工具决策失败（非法律问题，不强制检索）: {e}")
         return None
 
     tool_calls = list(getattr(decision, "tool_calls", None) or [])

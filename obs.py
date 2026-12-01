@@ -38,6 +38,7 @@
 import contextvars
 import json
 import os
+import sys
 import time
 import uuid
 from contextlib import contextmanager
@@ -138,16 +139,38 @@ def stage(name: str):
             yield trace
 
 
+_WARNED: Dict[str, bool] = {}
+
+
+def _warn_once(key: str, msg: str) -> None:
+    """同一条告警整个进程只喊一次，避免每个请求刷屏。"""
+    if _WARNED.get(key):
+        return
+    _WARNED[key] = True
+    print(msg, file=sys.stderr, flush=True)
+
+
 def _emit(record: Dict[str, Any]) -> None:
     line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
     print(line, flush=True)
     path = _file_path()
-    if path:
-        try:
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
-        except OSError:
-            pass                  # 落盘失败不能影响主流程，日志而已
+    if not path:
+        # 曾经的静默坑：.env 里 RAG_TRACE_FILE 出现两次、后者为空，
+        # dotenv 取后者 → 路径恒为空 → trace 只打到 stdout，文件永远不写，
+        # 所有依赖 trace 的分析（trace_stats / 路由统计）全成了盲的。
+        # 现在只要配了「开追踪」却没给路径，就自己喊出来。
+        _warn_once(
+            "no_path",
+            "⚠️ RAG_TRACE_LOG=1 但 RAG_TRACE_FILE 为空：trace 只打印不落盘。"
+            "检查 .env 是否有重复的 RAG_TRACE_FILE 空键（后者会覆盖前者）。",
+        )
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError as e:
+        # 落盘失败不能影响主流程，但必须留痕（以前这里是 pass，排查时无从下手）
+        _warn_once("write", f"⚠️ trace 落盘失败（{path}）: {e}")
 
 
 def finish(trace: Optional[Trace], **extra: Any) -> Optional[Dict[str, Any]]:
