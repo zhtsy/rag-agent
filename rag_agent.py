@@ -918,12 +918,33 @@ def _search_knowledge_base_impl(query: str = "", original_query: str = "") -> st
                 parts = body + ref_body + ([fact_block] if fact_block else [])
             return "\n\n---\n\n".join(parts)
 
+        # 问的是域外法本身 → 库里只有中国大陆法规，直接说清。
+        #
+        # 放在 missing_laws 之前，因为后者只认书名号：「香港利得税标准税率是多少」
+        # 不带书名号，名字闸根本不触发，分数闸也拦不住（实测 top1 0.0491 是运气好，
+        # 换成「美国专利法」这种同主题的，分数会直接上 0.9）。
+        # 这一层只兜「域外」一类，盖不住「境内但没收录」——那类见 assess 那段注释。
+        outside = _law_scope.outside_jurisdiction(raw_query or search_query)
+        if outside:
+            logger.info(f"🌏 域外法域：{outside}（知识库仅收录中国大陆法规）")
+            _obs.current().note(route="out_of_jurisdiction", candidates=0, top1=0.0, chunks=0)
+            return (
+                f"本知识库仅收录中国大陆法律法规，未收录{outside}的相关法规，"
+                f"无法就这一问题给出有出处的回答。"
+            )
+
         # 点名了《某法》，而库里一篇都没有 → 直接如实拒答。
         # 这一步必须放在检索之前：等到检索返回结果再判断就晚了，
         # 别的法里只要出现"计量"两个字就足以过相关性门槛（实测 P03 就是这样
         # 拿到 5 块《招标投标法》的）——有来源、有分数、但不是问的那部法，
         # 这种错用户看不出来。
         missing = _law_scope.missing_laws(search_query, _all_source_files())
+        # 没写书名号的法名走同一条闸。中文里「计量法第三十六条」本来就是完整指称，
+        # 只认《》等于把最常见的问法漏在闸外，只能靠检索分数兜——而近名法
+        # （库里只有母法、用户问实施条例/法本身）的分数能到 0.99，兜不住。
+        # 只在上面没判出结果时才补判，避免两套入口给出不一致的结论。
+        if not missing:
+            missing = _law_scope.missing_bare_laws(search_query, _all_source_files())
         if missing:
             names = "、".join("《%s》" % n for n in missing)
             logger.info(f"📕 未收录点名法: {missing}")
@@ -2385,6 +2406,25 @@ async def agent_node(state: AgentState, config: RunnableConfig = None):
                 AIMessage(content="", tool_calls=[_forge_tool_call(search_query, last_user_msg)])
             ]}
 
+        # 1.1b 没写书名号、但确实点了法名（「信托法规定受托人有哪些义务」）
+        #      → 同样不给模型「这题不用查」的发言权。
+        #
+        # 上面那条只认书名号（`_law_entities_in` 走的是《…》正则），而中文里
+        # 裸写法才是常态。实测后果：问「信托法…」，模型自决 need_tool=false，
+        # 一次检索都没发生，直接凭记忆编了「忠实义务／诚信义务／勤勉义务」，
+        # 外部看 status=ungrounded、sources 空，但用户拿到的是一段很像样的假答案。
+        # 强制检索之后，检索层里的 missing_bare_laws 会把它判成「库里没有」并如实拒答。
+        if not entities:
+            bare = _law_scope.bare_law_names(last_user_msg)
+            if bare:
+                logger.warning(
+                    f"⚠️ 裸法名 {bare}（未写书名号），代码强制注入检索请求！"
+                    f"query={last_user_msg!r}"
+                )
+                return {"messages": [
+                    AIMessage(content="", tool_calls=[_forge_tool_call(last_user_msg, last_user_msg)])
+                ]}
+
         # 1.2 让带工具的模型决策（ainvoke 非流式，这一轮不对前端输出任何东西）
         decision = await _run_tool_decision(prompt_messages, last_user_msg)
 
@@ -2426,6 +2466,26 @@ async def agent_node(state: AgentState, config: RunnableConfig = None):
     # ==============================================================
     # 阶段 2：纯流式生成最终答案（local_llm_stream，不绑定工具）
     # ==============================================================
+    # 本轮工具已经明确回执「库里没有」→ 不再给模型改口的机会。
+    #
+    # 实测（2026-12-01）：问「信托法规定受托人有哪些义务」，检索工具返回的是
+    # 「知识库中没有收录《信托法》，无法引用条文回答。」，日志 route=law_absent、
+    # 闸门判定都对，但生成阶段 7B 无视这条回执，自己编了「忠实义务／诚信义务／
+    # 勤勉义务」三段，status 落成 ungrounded——用户看到的是一个很像样的错答案。
+    # 同一路径问「计量法第三十六条」它却照说了，所以这是概率问题，
+    # 靠提示词约束不住，必须在这里确定性地截住。
+    if already_retrieved:
+        _tool_msgs = [
+            m for m in _current_turn_messages(messages)
+            if isinstance(m, ToolMessage) and isinstance(m.content, str)
+        ]
+        if _tool_msgs and all(m.content.strip().startswith(_NO_EVIDENCE_MARKERS)
+                              for m in _tool_msgs):
+            refusal = _tool_msgs[0].content.strip()
+            logger.warning(f"🛑 工具已判「无证据」，跳过生成直接拒答：{refusal[:48]}")
+            _push_token(thread_id, refusal)
+            return {"messages": [AIMessage(content=refusal)]}
+
     logger.info("💧 阶段2：纯流式生成（不绑定工具，逐 token 推送）")
 
     base_prompt = SYSTEM_PROMPT_ANSWER_WITH_DOCS if already_retrieved else SYSTEM_PROMPT_ANSWER_NO_DOCS
