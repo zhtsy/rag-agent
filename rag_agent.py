@@ -378,6 +378,17 @@ def _remember_entities(thread_id: str, entities: List[str]) -> None:
 _ARTICLE_REF_RE = _lg.ARTICLE_REF_RE
 _int2cn = _lg.int2cn
 
+# 精确条号直取时，同一条最多回几块。
+#
+# 为什么需要这个数：长条会被切成多块（续块仍带同一个 article），实测 3,832 组
+# 「同法同条多块」，最多一组 9 块。原来硬编码 `docs[:2]`，等于长条只回四分之一，
+# 而且 Chroma 的返回顺序不保证 —— 是"随机的两块"。
+#
+# 为什么还要留上限而不是全返回：上限防的是上下文爆炸（9 块 × 220 字 ≈ 2,000 字，
+# 再加历史 8 轮会挤掉 7B 的 4096 窗口），不是防"条太长"。8 块覆盖实测最长的一条；
+# 真出现更长的，宁可截尾也不能把 prompt 撑爆。
+_EXACT_ARTICLE_MAX_CHUNKS = 8
+
 
 _SOURCE_FILES_CACHE: Optional[List[str]] = None
 _LAW_STEMS_CACHE: Optional[List[str]] = None
@@ -666,7 +677,9 @@ def _exact_article_lookup(query: str) -> List[Document]:
     for fname in files:
         # 直接用 法+条号 组合查询，不再把整部法拉下来逐块搜。
         # 「民法典」一份就 1,260 块，全量取回再过滤既慢又没必要 ——
-        # 建库时每块都带 article（覆盖率 100%），where 组合能精确命中。
+        # 建库时按条切块的文档都带 article；实测全库覆盖 85.6%（27,260/31,856），
+        # 缺的 14.4% 是 PDF 块、无条号结构的 md 和图片块，它们落不到这条分支，
+        # 由下面的"正文含条号"兜底路径接手（那条路不认识 article 字段）。
         try:
             got = vectorstore.get(
                 where={"$and": [{"source_file": fname}, {"article": needle}]},
@@ -683,7 +696,18 @@ def _exact_article_lookup(query: str) -> List[Document]:
             # 纳税申报」答成「需要办理」——同为 generation_loss，但一条本来通过的
             # 题挂掉了。分片顺序是既有缺陷（见 _order_article_chunks），
             # 修它该单独验证，不该夹在图谱接入里悄悄改变既有基线。
-            return docs[:2]
+            #
+            # 但**不能只取两块**（2026-12-01 修）：长条被切成多块时，
+            # 取两块 = 只答了这条的一部分，而返回顺序不保证，是"随机的两块"。
+            # 全库 3,832 组同法同条多块，最多 9 块，见 _EXACT_ARTICLE_MAX_CHUNKS。
+            # 影响面已实测：71 题里 31 道走这条分支，只有 G01（3 块）/ G06（5 块）
+            # 两道的行为会变，其余 29 道都是 1~2 块，与原来完全等价。
+            if len(docs) > 1:
+                logger.info(
+                    f"📖 条号直取命中 {len(docs)} 块（{fname} {needle}），"
+                    f"全部回给模型（上限 {_EXACT_ARTICLE_MAX_CHUNKS}）"
+                )
+            return docs[:_EXACT_ARTICLE_MAX_CHUNKS]
 
         # 旧索引（定长切块）没有 article 字段，上面那条必然 0 行 ——
         # 退回"正文里出现条号"的判据。只对没有该字段的索引有意义。
