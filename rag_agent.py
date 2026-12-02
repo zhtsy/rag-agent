@@ -486,12 +486,31 @@ def _all_source_files() -> List[str]:
     global _SOURCE_FILES_CACHE
     if _SOURCE_FILES_CACHE is None:
         try:
-            got = vectorstore.get(include=["metadatas"])
-            _SOURCE_FILES_CACHE = sorted({
-                str(m.get("source_file") or m.get("source") or "").split("/")[-1]
-                for m in got["metadatas"]
-            } - {""})
-        except Exception:
+            # 分批读：一次性 get() 会把全部 id 拼进 SQL 的 IN (...)，
+            # 条目数超过 SQLite 变量上限（32766）时直接抛异常。而下面那个
+            # except 会把它吞成空清单 —— 表现是"库里一部法都没有"，
+            # 于是所有点名法的问题都答"知识库中没有收录《X》"。
+            # **不报错、不降级提示，纯静默失效**，实测在 33,113 块时踩中。
+            names = set()
+            offset, batch = 0, 4000
+            while True:
+                got = vectorstore.get(limit=batch, offset=offset,
+                                      include=["metadatas"])
+                n = len(got["metadatas"] or [])
+                if n == 0:
+                    break
+                names.update(
+                    str(m.get("source_file") or m.get("source") or "").split("/")[-1]
+                    for m in got["metadatas"]
+                )
+                offset += n
+                if n < batch:
+                    break
+            _SOURCE_FILES_CACHE = sorted(names - {""})
+            logger.info(f"📁 来源清单装载 {len(_SOURCE_FILES_CACHE)} 个文件（分批 {batch}）")
+        except Exception as e:  # noqa: BLE001
+            # 不再静默：清单为空 = 法名闸全部判"未收录"，必须能从日志看出来。
+            logger.warning(f"⚠️ 来源清单装载失败（法名闸将误判全部未收录）: {e}")
             _SOURCE_FILES_CACHE = []
     return _SOURCE_FILES_CACHE
 

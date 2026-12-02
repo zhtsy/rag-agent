@@ -98,10 +98,32 @@ def build_bm25_retriever():
     # 传共享单例（与 rag_agent 用的是同一个模型对象），不再新加载一份 400MB。
     embedding_model = get_embeddings()
     vectorstore = Chroma(persist_directory=PERSIST_DIR, embedding_function=embedding_model)
-    data = vectorstore.get()
+    # 分批读，不要一次 get()。
+    #
+    # 全量 get() 会把索引里所有 id 拼进一条 SQL 的 IN (...) 里，条目总数一旦
+    # 超过 SQLite 的变量上限（32766）就直接抛
+    # "Internal error: error returned from database: (code: 1) too many SQL variables"。
+    # 这不是检索变慢，是**进程在 import 阶段就起不来**，整个服务 502。
+    # 实测：31,856 块正常，补到 33,113 块立刻触发。语料只会越补越多，
+    # 所以这里必须分批，不能靠"暂时还没超"。
+    docs: list = []
+    metas: list = []
+    offset, batch = 0, 4000
+    while True:
+        data = vectorstore.get(limit=batch, offset=offset,
+                               include=["documents", "metadatas"])
+        got = len(data["documents"] or [])
+        if got == 0:
+            break
+        docs.extend(data["documents"])
+        metas.extend(data["metadatas"])
+        offset += got
+        if got < batch:
+            break
+    print("📚 BM25 语料装载 %d 块（分批 %d）" % (len(docs), batch))
     return SimpleBM25Retriever(
-        documents=data["documents"],
-        metadatas=data["metadatas"],
+        documents=docs,
+        metadatas=metas,
         k=10
     )
 
