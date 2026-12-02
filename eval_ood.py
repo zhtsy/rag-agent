@@ -184,13 +184,13 @@ def summarize(rows: list) -> dict:
         if not sub:
             continue
         scores = [r["top_score"] for r in sub if isinstance(r["top_score"], (int, float))]
-        ok = sum(1 for r in sub if r["ok"])
+        ok = sum(1 for r in sub if r.get("ok"))
         out[cat] = {
             "n": len(sub),
             "ok": ok,
             "rate": round(ok / len(sub), 4) if sub else 0.0,
-            "refused": sum(1 for r in sub if r["refused"]),
-            "declared": sum(1 for r in sub if r["declared"] and not r["refused"]),
+            "refused": sum(1 for r in sub if r.get("refused")),
+            "declared": sum(1 for r in sub if r.get("declared") and not r.get("refused")),
             # 没拿到分数 = 压根没走检索（决策层判定"不用查"，直接作答）。
             # 这类题**没经过 0.15 这道门**，把它们算进阈值分布会把分界线画歪。
             "no_retrieval": sum(1 for r in sub if r["top_score"] is None),
@@ -292,7 +292,7 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             r = {"id": c["id"], "category": c.get("category"),
                  "question": c.get("question"), "status": "ERROR",
-                 "refused": None, "top_score": None, "sources": [],
+                 "refused": None, "declared": None, "top_score": None, "sources": [],
                  "src_hit": None, "ok": False, "answer": str(e)[:200],
                  "note": c.get("note", "")}
         rows.append(r)
@@ -303,13 +303,23 @@ def main() -> int:
         if args.sleep:
             time.sleep(args.sleep)
 
-    summary = summarize(rows)
-    print_report(summary)
-
     out = Path(args.out)
     if not out.is_absolute():
         out = BASE_DIR / out
     out.parent.mkdir(parents=True, exist_ok=True)
+
+    # 先落盘原始行：单题超时/异常不能连带把整份报告弄丢（实测吃过这个亏，
+    # summarize 因为 ERROR 行缺字段抛 KeyError，40 题结果全没了）。
+    out.write_text(json.dumps({
+        "base": args.base,
+        "elapsed": round(time.time() - t0, 1),
+        "summary": {},
+        "rows": rows,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    summary = summarize(rows)
+    print_report(summary)
+
     out.write_text(json.dumps({
         "base": args.base,
         "elapsed": round(time.time() - t0, 1),
