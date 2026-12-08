@@ -39,9 +39,11 @@ jobs:
 
       - name: 跑测试
         run: |
-          # --color=no：CI 上若开了色码，grep 的 ^FAILED 会匹配不到
-          python -m pytest -q --tb=short --color=no > pytest.log 2>&1
-          status=$?
+          # GitHub 默认 shell 是 `bash -e`：pytest 一返回非 0，脚本就在下一行之前
+          # 退出，后面收集失败信息的代码全都不执行（这个坑踩了三次）。
+          # 用 `|| status=$?` 把退出码接住，否则 annotation 永远是空的。
+          status=0
+          python -m pytest -q --tb=short --color=no > pytest.log 2>&1 || status=$?
           if [ "$status" -ne 0 ]; then
             # 每题压成一条单行 annotation（API: check-runs/<id>/annotations）。
             # 网页日志是 JS 异步加载的，API 的 logs 端点要认证，这是唯一
