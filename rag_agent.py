@@ -62,6 +62,33 @@ import faithfulness as _fa
 # 多轮话题判定（见 topic_guard.py）：决定这一轮要不要拼摘要、能不能沿用上轮实体。
 import topic_guard as _tg
 import tool_router as _tr   # 确定性工具路由（「库里有哪些法」这类元问题），纯函数可单测
+
+# 纯逻辑模块（二）：问句形态判定与改写策略 / 引注与证据抽取。
+# 这两段原来长在本文件里，想在 CI 里测就得先把 torch + FlagEmbedding 装起来，
+# 于是 tests/test_self_contained.py、test_sources_calc.py、test_source_label.py
+# 长期挂着 importorskip 整文件跳过。搬出去之后它们只依赖 re / os / langchain_core。
+#
+# 为什么还要留这批下划线别名：本文件里 _has_pronoun 用了 4 次、_rewrite_pronoun 2 次、
+# _doc_source 6 次，sandbox 脚本也按 `rag_agent._PRONOUN_RE / _SOURCE_TAG_RE` 取值。
+# 全部改成 `_qs.has_pronoun(...)` 只会制造一次无声的大范围改名，收益是零。
+# 与 `_ARTICLE_REF_RE = _lg.ARTICLE_REF_RE` 同一套做法：**实现只有一份，名字兼容旧调用**。
+import query_signals as _qs
+import citation as _cite
+
+PRONOUNS = _qs.PRONOUNS
+_PRONOUN_RE = _qs.PRONOUN_RE
+_has_pronoun = _qs.has_pronoun
+_rewrite_pronoun = _qs.rewrite_pronoun
+_query_is_self_contained = _qs.is_self_contained
+_rewrite_mode = _qs.rewrite_mode
+
+_SOURCE_TAG_RE = _cite.SOURCE_TAG_RE
+_NO_EVIDENCE_MARKERS = _cite.NO_EVIDENCE_MARKERS
+_norm_source_name = _cite.norm_source_name
+_doc_source = _cite.doc_source
+_sources_from_turn = _cite.sources_from_turn
+_contexts_from_turn = _cite.contexts_from_turn
+_scores_from_turn = _cite.scores_from_turn
 # 可观测性：请求级 request_id + 分阶段耗时（见 obs.py 顶部说明）
 import obs as _obs
 # 选块策略：窗口/门槛/加成/top-k 与"是否检索落空"的判定全在这里，
@@ -221,13 +248,11 @@ _RERANK_LOCK = threading.Lock()
 # 原来这里是一张 29 条 demo 实体词表（小智 / 加里奥 / 番茄炒蛋），法律问句永远
 # 抽不到，等于实体记忆恒空、「它」「这个」永远替换不进去 —— 2026-11-25 换掉。
 
-# 指代词表：用于判断"这一轮是不是在追问上一轮的实体"
-# 注意：不收 "该"/"其"——它们会命中"应该""其他""其实"等常用词，造成无辜强制检索
-PRONOUNS = ("这位", "那位", "这只", "这个", "那个", "他", "她", "它")
-# (?<!其) 是为了避开"其他""其它"里的那个代词字。
-# 「其它」一度漏了负向断言：法律文本里"其它情形""其它组织"极常见，
-# 命中之后会把上一轮的实体硬塞进一个本来通顺的问句，query 直接被改写坏。
-_PRONOUN_RE = re.compile(r'这位|那位|这只|这个|那个|(?<!其)他|她|(?<!其)它')
+# 指代词表与「问句是否自包含」的判据已搬到 query_signals.py（纯逻辑、零重依赖，
+# 这样 tests/test_self_contained.py 不用加载模型就能在 CI 里跑）。
+# 下面保留同名别名：本文件有 4 处 _has_pronoun、2 处 _rewrite_pronoun，外部脚本和
+# sandbox 也按 `rag_agent._PRONOUN_RE` 取值，改成模块限定名只会制造一次无声改名。
+# 与 `_ARTICLE_REF_RE = _lg.ARTICLE_REF_RE` 同一套做法：只留一个实现。
 
 # thread_id -> 上一轮出现过的实体列表。
 # 作用：当 Qwen 7B 偷懒没有改写代词时，做一次"确定性的兜底改写"，不依赖大模型自觉。
@@ -365,43 +390,9 @@ def _law_entities_in(text: str) -> List[str]:
     return out
 
 
-def _has_pronoun(text: str) -> bool:
-    """用正则判断对话里面是否有指代词，从而判断是否是追问上句话的实体"""
-    return bool(text) and bool(_PRONOUN_RE.search(text))
-
-
-def _rewrite_pronoun(text: str, entities: List[str]) -> str:
-    """
-    确定性代词消解：把"他/它/这个"替换成上一轮记忆里的实体。
-    不依赖大模型，7B 再偷懒也绕不过去。
-    """
-    if not text or not entities:
-        return text
-    return _PRONOUN_RE.sub(entities[0], text, count=1)
-
-
-# 改写只在「问句自己说不清对象」时才有信息量：代词（它/这个）、省略式追问（那呢）、
-# 极短问句。其余情况下模型改写只是把「是怎么规定的」换个说法，而**换法每次不同**，
-# 检索到的块就跟着每次不同。实测（2026-11-25，同一题连打两次）：
-#   改写 A「商标法 集体商标 是指什么」 / 改写 B「商标法 集体商标 定义」
-#   → top-k 里第 3、4 块直接换了两条条文（0.9918→0.9941），答案跟着变。
-# 加上模型侧本身不保证逐字复现（DeepSeek 实测 2/3），这就是"同一题 1 过 2 挂"的
-# 第二个来源，且它比 seed 更隐蔽：seed 只影响生成，改写影响的是**证据**。
-# 所以自包含问句直接用原话检索 —— 既确定，也省掉一次无谓的语义漂移。
-_ELIDE_START_RE = re.compile(r"^(那|那么|还有|再|另外|同样|它|他|她|该|此|这)")
-
-
-def _query_is_self_contained(text: str) -> bool:
-    """问句自己说清了对象，不依赖历史消解指代。"""
-    t = (text or "").strip()
-    if len(t) < 8 or _has_pronoun(t):
-        return False
-    return not _ELIDE_START_RE.match(t)
-
-
-def _rewrite_mode() -> str:
-    """RAG_QUERY_REWRITE: auto（默认，自包含问句用原话）/ llm（一律用模型改写）/ raw（一律原话）"""
-    return (os.getenv("RAG_QUERY_REWRITE") or "auto").strip().lower()
+# 代词判据与确定性消解的实现都在 query_signals.py（顶部 import 区已有
+# `_has_pronoun = _qs.has_pronoun` / `_rewrite_pronoun = _qs.rewrite_pronoun`），
+# 这里不要再写第二份——两份规则迟早分叉。
 
 
 def _remember_entities(thread_id: str, entities: List[str]) -> None:
@@ -2842,156 +2833,9 @@ async def arun_conversation(user_input: str, thread_id: str = "test_user"):
     return _finalize_conversation(result)
 
 
-# 检索结果里的来源标记：search_knowledge_base 用 "【来源：xxx】\n正文" 拼接
-_SOURCE_TAG_RE = re.compile(r"【来源：([^】]+)】")
-# 检索结果里的置信度标记：search_knowledge_base 用 "【置信度：0.xxxx】" 嵌入 reranker 分数
-_SCORE_TAG_RE = re.compile(r"【置信度：([0-9.]+)】")
-
-
-# 来源路径前缀，长的必须排在短的之前
-_SOURCE_PREFIXES = ("./knowledge_base/", "knowledge_base/", "./")
-
-# PDF 语料的文件名带日期和对象 id（`..._20201017_ff808081752b7d43.pdf`），
-# 展示前要洗掉。md 语料没有这个尾巴，所以只匹配「日期 + ≥4 位十六进制」。
-_PDF_SOURCE_RE = re.compile(r"^(?P<stem>.+?)_\d{8}_[0-9a-f]{4,}(?P<ext>\.pdf)$", re.IGNORECASE)
-
-# 检索"没找到 / 出错"的回执文案。它们没有【来源：】标记，也不是证据，
-# 不能当 context 下发（否则拒答题也会有一堆"上下文"，事实核查会被喂假证据）。
-_NO_EVIDENCE_MARKERS = (
-    "未在知识库中找到",
-    "图谱中未找到",
-    "图谱检索出错",
-    "检索工具执行失败",
-    "检索问题为空",
-    # 点名法库里没有时的回执。它也是"没有证据"，不是一块证据——
-    # 漏了这条的后果实测过：assess 把它当成 1 块证据，于是判定"不够"再补查一次，
-    # 而补查必然还是空（missing_laws 在检索前就判死了），白花一个来回。
-    "知识库中没有收录",
-)
-
-
-def _doc_source(meta: dict) -> str:
-    """从索引元数据里取出**可展示的来源名**。
-
-    为什么不能只读 metadata["source"]：
-        只有最早的 145 块索引（手工灌入）写了 `source`；走 ingest 管线建的
-        多格式索引（chroma_db_v2 / v3 / law）写的是 `source_file` + `source_path`。
-        只读 `source` 的话，整条多格式链路都会把来源标成「未知来源」——
-        前端看不出来源，评测比对 expected_source 也永远不命中，
-        表现出来就是"召回率 0.20"这种假故障。
-    """
-    for key in ("source_file", "source", "source_path"):
-        val = meta.get(key)
-        if val and str(val).strip():
-            # source_path 是绝对路径，展示与比对都要 basename
-            return _norm_source_name(os.path.basename(str(val).strip())
-                                     if key == "source_path" else str(val).strip())
-    return "未知来源"
-
-
-def _norm_source_name(name: str) -> str:
-    """统一来源写法。
-
-    同一个文件在两条检索路径里写法不一致：
-        · 向量库 metadata["source"]  → "./knowledge_base/test8.txt"
-        · 图谱节点 source（fix_source）→ "test8.txt"
-    不归一的话，同一条来源会以两种形式同时出现在 sources 里，
-    前端看起来像两个不同文件，评测比对 expected_source 也会误判。
-
-    另外把 PDF 文件名洗成人类可读的样子：索引里的 `source_file` 是原始文件名
-    `中华人民共和国专利法_20201017_ff808081752b7d43.pdf`，那串日期和对象 id
-    对用户没有任何意义，直接展示会让来源栏变成一行乱码。
-    """
-    name = (name or "").strip()
-    for pref in _SOURCE_PREFIXES:
-        if name.startswith(pref):
-            name = name[len(pref):]
-            break
-    m = _PDF_SOURCE_RE.match(name)
-    if m:
-        stem = m.group("stem").replace("中华人民共和国", "").strip() or m.group("stem")
-        return f"{stem}{m.group('ext')}"
-    return name
-
-
-def _sources_from_turn(turn_messages: Sequence[BaseMessage]) -> List[str]:
-    """
-    阶段2 不再输出 JSON，"sources" 字段没了 —— 但前端还要展示来源。
-    这里直接从本轮检索结果的【来源：xxx】里抽，比让模型自己编更准。
-    """
-    out: List[str] = []
-    used_calc = False
-    for msg in turn_messages:
-        if not isinstance(msg, ToolMessage) or not isinstance(msg.content, str):
-            continue
-        tool_name = getattr(msg, "name", "")
-        # list_laws 给的是法规目录，正文里本来就没有【来源：】——它不是检索结果。
-        # 不补这一条，一次正确的目录查询会被判成 ungrounded（sources 空 + 有答案
-        # = "无证据硬答"），而实际上每个字都来自索引元数据。
-        if tool_name == "list_laws" and "知识库法规目录" not in out:
-            out.append("知识库法规目录")
-        elif tool_name == "calculate":
-            used_calc = True
-        for raw in _SOURCE_TAG_RE.findall(msg.content):
-            name = _norm_source_name(raw)
-            if name and name not in out:
-                out.append(name)
-
-    # 纯算术题：答案的唯一依据就是计算器本身，返回里当然没有【来源：】。
-    # 不补这一条会被判成 ungrounded（有答案 + sources 空 = 无证据硬答），
-    # 但它不是编的，是算的。只在**没有任何检索来源**时才补——「先算金额再查法条」
-    # 那种题已经有法条来源了，多挂一个计算器只会让来源列表变吵。
-    if not out and used_calc:
-        out.append("计算器")
-    return out
-
-
-def _contexts_from_turn(turn_messages: Sequence[BaseMessage]) -> List[str]:
-    """从本轮 ToolMessage 里抽出【检索到的原始文档块】列表（数据飞轮的证据来源）。
-
-    注意：这是"原文"，不是模型总结过的 sources 文件名。
-    有了它，离线归因才能做事实比对（判断回答是忠于上下文，还是无中生有）。
-
-    拼接约定（与 search_knowledge_base 的返回保持一致）：
-        search_knowledge_base 把 top_k 个块拼成 "【来源：xxx】\\n正文"，块间用 "\\n\\n---\\n\\n" 分隔，
-        所以这里按同一个分隔符切回去，切出来的每一块就是一条独立 context。
-        其它工具（图谱检索 / 报错字符串）没有这个分隔符，整体当作一条。
-
-    只吃本轮的 ToolMessage —— 否则上一轮的检索结果会污染本轮的证据链。
-    """
-    contexts: List[str] = []
-    for msg in turn_messages:
-        if not isinstance(msg, ToolMessage) or not msg.content:
-            continue
-
-        content = msg.content if isinstance(msg.content, str) else str(msg.content)
-
-        if "【来源：" in content:
-            chunks = content.split("\n\n---\n\n")
-            contexts.extend([c.strip() for c in chunks if c.strip()])
-        elif content.strip().startswith(_NO_EVIDENCE_MARKERS):
-            # "未在知识库中找到相关信息。" / "图谱中未找到相关信息。" 这类回执不是证据
-            continue
-        else:
-            contexts.append(content.strip())
-
-    return contexts
-
-
-def _scores_from_turn(turn_messages: Sequence[BaseMessage]) -> List[float]:
-    """从本轮 ToolMessage 里提取 reranker 打分（降序）。"""
-    scores: List[float] = []
-    for msg in turn_messages:
-        if not isinstance(msg, ToolMessage) or not isinstance(msg.content, str):
-            continue
-        for s in _SCORE_TAG_RE.findall(msg.content):
-            try:
-                val = float(s)
-                if 0.0 <= val <= 1.0:
-                    scores.append(val)
-            except (TypeError, ValueError):
-                pass
-    return sorted(scores, reverse=True)
+# 来源标签正则、来源名归一、以及从本轮 ToolMessage 抽 sources / contexts / scores
+# 已整体搬到 citation.py（纯逻辑，只需 os / re / langchain_core，CI 能真跑测试）。
+# 上面 import 区保留了 _doc_source / _sources_from_turn / _contexts_from_turn 等别名。
 
 
 # ========== 12. 置信度：全局唯一口径 ==========

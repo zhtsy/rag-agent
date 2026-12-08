@@ -13,15 +13,13 @@
 
 from __future__ import annotations
 
-import pytest
-
-# CI 只装 pytest（见 .github/workflows/ci.yml）：`from rag_agent import _sources_from_turn`
-# 会把 torch / FlagEmbedding 一并拖进来，CI 装不起也不该装。缺重依赖时整文件跳过。
-pytest.importorskip("torch", reason="CI 不装 torch/FlagEmbedding，本文件需 import rag_agent")
-
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from rag_agent import _sources_from_turn
+# 实现已搬到 citation.py：只依赖 os / re / langchain_core，CI 里能真跑。
+# 原来这里写的是 `from rag_agent import _sources_from_turn`，那会把 torch /
+# FlagEmbedding 一并拖进来，于是只能 importorskip("torch") 整文件跳过 ——
+# 等于"status 会不会误判 ungrounded"这条一直没人守。
+from citation import sources_from_turn as _sources_from_turn
 
 
 def _tool(name: str, content: str) -> ToolMessage:
