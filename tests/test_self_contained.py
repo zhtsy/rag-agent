@@ -5,6 +5,12 @@
 代词就再也消解不了），也不能太窄（该跳的没跳，抖动照旧）。
 """
 
+import pytest
+
+# CI 只装 pytest（见 .github/workflows/ci.yml）：本文件要 import rag_agent，而它顶层
+# 就 import torch / FlagEmbedding，CI 装不起也不该装。缺重依赖时整文件跳过。
+pytest.importorskip("torch", reason="CI 不装 torch/FlagEmbedding，本文件需 import rag_agent")
+
 import rag_agent as ra
 
 

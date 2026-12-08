@@ -1,3 +1,13 @@
 # 开发/CI 依赖（不进运行镜像）
 # 用法：pip install -r requirements-dev.txt && pytest
 pytest>=8.0
+
+# 测试目标模块的真实 import 依赖。这些都不是重模型，装下来几十 MB、十几秒；
+# rag_agent 顶层的 torch / FlagEmbedding / chromadb 刻意不在其中——需要它们的
+# 测试文件用 pytest.importorskip 在 CI 里整文件跳过（见 tests/test_llm_seed.py）。
+langchain-core>=0.3        # test_sources_calc 直接用 Message 类型
+langgraph>=0.2             # test_redis_checkpoint 继承 BaseCheckpointSaver
+langchain-neo4j>=0.2       # test_law_graph -> law_graph -> graph_retriever
+redis>=5.0                 # test_redis_checkpoint 判「有 redis 时走 RedisSaver」
+loguru>=0.7                # law_graph / redis_checkpoint 的 logger
+python-dotenv>=1.0         # graph_retriever 读 .env

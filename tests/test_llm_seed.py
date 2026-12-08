@@ -7,6 +7,13 @@
 
 import os
 
+import pytest
+
+# CI 只装 pytest（见 .github/workflows/ci.yml）：本文件要 import rag_agent，而它顶层
+# 就 import torch / FlagEmbedding / langchain_deepseek，CI 装不起也不该装。
+# 缺重依赖时整文件跳过；本地与容器内（依赖齐全）照常跑。
+pytest.importorskip("torch", reason="CI 不装 torch/FlagEmbedding，本文件需 import rag_agent")
+
 import rag_agent
 
 

@@ -13,6 +13,12 @@
 
 from __future__ import annotations
 
+import pytest
+
+# CI 只装 pytest（见 .github/workflows/ci.yml）：`from rag_agent import _sources_from_turn`
+# 会把 torch / FlagEmbedding 一并拖进来，CI 装不起也不该装。缺重依赖时整文件跳过。
+pytest.importorskip("torch", reason="CI 不装 torch/FlagEmbedding，本文件需 import rag_agent")
+
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from rag_agent import _sources_from_turn
