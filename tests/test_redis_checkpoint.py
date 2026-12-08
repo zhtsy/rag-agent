@@ -269,7 +269,14 @@ def test_connect_falls_back_when_forced(monkeypatch):
     assert isinstance(sv, InMemorySaver)
 
 
-def test_connect_uses_redis_when_available(monkeypatch):
+def test_connect_uses_redis_when_available(client, monkeypatch):
+    """有 redis 时必须真连上。
+
+    依赖 `client` fixture 探活：它 ping 不通就 pytest.skip。CI（GitHub Actions）
+    不提供 redis 服务，本用例以前硬连 6379，connect() 降级成 InMemorySaver，
+    断言直接失败——三个 Python 版本一起红，就是这么来的（2026-12-08）。
+    本地/容器里有 redis 时照常执行。
+    """
     monkeypatch.setattr(rc, "_last_fail_at", 0.0)
     monkeypatch.setenv("REDIS_URL", REDIS_URL)
     monkeypatch.setenv("RAG_CHECKPOINT_BACKEND", "auto")
