@@ -17,6 +17,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:
+      # 关掉 fail-fast：一个版本先失败就把另外两个变成 cancelled，等于把
+      # 「是某个 Python 版本特有的问题，还是三个版本共有的问题」这个判断依据抹掉。
+      fail-fast: false
       matrix:
         # 3.12 是生产版本（Dockerfile 用 python:3.12-slim），必须在矩阵里，
         # 否则「本地跑得通、镜像里跑不通」这类问题永远只能等部署时才发现。
@@ -35,4 +38,17 @@ jobs:
           pip install -r requirements-dev.txt
 
       - name: 跑测试
-        run: python -m pytest -q
+        run: |
+          python -m pytest -q --tb=short > pytest.log 2>&1
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            # 失败用例写成 annotation：网页日志要点进去才看得到，annotation 在
+            # API（check-runs/<id>/annotations）和邮件通知里都能直接读到。
+            grep -E '^(FAILED|ERROR)' pytest.log | head -8 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -40 pytest.log
+          else
+            tail -2 pytest.log
+          fi
+          exit "$status"
