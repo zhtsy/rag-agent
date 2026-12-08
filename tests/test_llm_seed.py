@@ -12,6 +12,11 @@ import pytest
 # CI 只装 pytest（见 .github/workflows/ci.yml）：本文件要 import rag_agent，而它顶层
 # 就 import torch / FlagEmbedding / langchain_deepseek，CI 装不起也不该装。
 # 缺重依赖时整文件跳过；本地与容器内（依赖齐全）照常跑。
+#
+# 为什么这个文件**不能**像 test_self_contained / test_sources_calc 那样搬出去：
+# 它断言的是 cloud_llm.temperature == 0、local_llm.seed == LLM_SEED 这类**已构造好的
+# 模型实例**上的属性，构造过程本身就要 langchain_deepseek 与 Ollama。这不是纯函数，
+# 搬不走。纯逻辑能测的部分（判据、来源抽取）已经搬到 query_signals / citation 了。
 pytest.importorskip("torch", reason="CI 不装 torch/FlagEmbedding，本文件需 import rag_agent")
 
 import rag_agent
