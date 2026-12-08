@@ -562,14 +562,55 @@ async function send() {
 
     const node = appendAssistant();
     const caret = '<span class="caret"></span>';
-    let raw = '';
+    let raw = '';             // 模型已经吐出的全文
+    let shown = 0;            // 已经画到屏幕上多少字
     let pending = false;
+    let streamDone = false;
+    let stageLabel = '';
+    let stageBase = '';
+    let stageAt = 0;
+    let stageSlot = -1;
+    let tickTimer = 0;
 
     const paint = () => {
       pending = false;
-      node.body.innerHTML = md(raw) + caret;
+      const head = stageLabel
+        ? `<div class="stage"><span class="stage-dot"></span>${esc(stageLabel)}</div>`
+        : '';
+      const tail = (streamDone && shown >= raw.length) ? '' : caret;
+      node.body.innerHTML = head + md(raw.slice(0, shown)) + tail;
       scrollToBottom();
     };
+    const render = () => { if (!pending) { pending = true; requestAnimationFrame(paint); } };
+    const setStage = (label) => {
+      stageBase = label || '';
+      stageLabel = stageBase;
+      stageAt = Date.now();
+      stageSlot = -1;
+      render();
+    };
+
+    // 模型是突发吐字的（一次几十字），照原样画会"啪"地整段出现。
+    // 这里每 28ms 推进一小步，积压多时自动加速，保证结束时追得平。
+    const tick = () => {
+      if (shown < raw.length) {
+        const backlog = raw.length - shown;
+        shown = Math.min(raw.length, shown + (backlog > 160 ? Math.ceil(backlog / 6) : backlog > 30 ? 3 : 1));
+        render();
+      }
+      // 阶段行带秒数：等待 3 秒时，一个还在跳的数字比一句静止的话更让人安心
+      if (stageBase) {
+        const slot = Math.floor((Date.now() - stageAt) / 500);
+        if (slot !== stageSlot) {
+          stageSlot = slot;
+          stageLabel = slot > 0 ? `${stageBase} · ${(slot * 0.5).toFixed(1)}s` : stageBase;
+          render();
+        }
+      }
+      tickTimer = setTimeout(tick, 28);
+    };
+    tickTimer = setTimeout(tick, 28);
+    setStage('正在连接…');
 
     const res = await fetch('/chat/stream', {
       method: 'POST',
@@ -608,9 +649,12 @@ async function send() {
           let obj;
           try { obj = JSON.parse(payload); } catch { continue; }
 
+          if (typeof obj.stage === 'string') {
+            setStage(obj.label || '');
+          }
           if (typeof obj.text === 'string') {
+            if (!raw) setStage('');       // 第一个字到了，进度行撤掉
             raw += obj.text;
-            if (!pending) { pending = true; requestAnimationFrame(paint); }
           }
           if (obj.error) throw new Error(obj.error);
           if (obj.sources || obj.status) {
@@ -625,6 +669,18 @@ async function send() {
       }
     }
 
+    streamDone = true;
+    // 等平滑队列追平再收尾（最多 3s），否则界面上会少最后一段
+    await new Promise((resolve) => {
+      const began = Date.now();
+      const wait = () => {
+        if (shown >= raw.length || Date.now() - began > 3000) resolve();
+        else setTimeout(wait, 30);
+      };
+      wait();
+    });
+    clearTimeout(tickTimer);
+    stageLabel = '';
     node.body.innerHTML = md(raw);
     node.body.dataset.raw = raw;
     node.finish(meta || { status: 'answered' });

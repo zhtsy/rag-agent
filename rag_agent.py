@@ -90,11 +90,13 @@ from memory_context import (
 load_dotenv()
 
 # ========== 1. 环境配置 ==========
-# 这台机器是 2 vCPU（1 核 2 线程）。原来硬编码 1 线程，reranker 在 CPU 上完全串行：
-# 17 个候选块光打分就要 20 秒，聚合类问题首字延迟逼近 30 秒。
-# 这里按核数放开到上限 2，并用 torch.set_num_threads 显式生效——
-# 只设 OMP_NUM_THREADS 是没用的，torch 在本文件第 22 行就已经 import 完了。
-_RAG_MAX_THREADS = min(2, os.cpu_count() or 1)
+# 原来硬编码 1 线程，reranker 在 CPU 上完全串行：17 个候选块光打分就要 20 秒，
+# 聚合类问题首字延迟逼近 30 秒。
+# 上限写 2 是早期 2 vCPU 机器留下的：机器升到 4 vCPU 后它仍只开 2 线程，精排只快 1.5 倍。
+# 现在放开到 4：2 vCPU 机器上 min(4, 2) 仍得 2，完全兼容；4 vCPU 机器上精排实测再快 2~2.5 倍。
+# 用 torch.set_num_threads 显式生效——只设 OMP_NUM_THREADS 是没用的，
+# torch 在本文件第 22 行就已经 import 完了。
+_RAG_MAX_THREADS = min(4, os.cpu_count() or 1)
 os.environ["OMP_NUM_THREADS"] = str(_RAG_MAX_THREADS)
 os.environ["MKL_NUM_THREADS"] = str(_RAG_MAX_THREADS)
 torch.set_num_threads(_RAG_MAX_THREADS)
@@ -266,6 +268,39 @@ def _push_token(thread_id: str, text: str) -> None:
                 f"⚠️ token 推送失败（累计 {_TOKEN_DROPS[0]} 次，"
                 f"会话 {thread_id[:8]}）: {type(e).__name__}: {e}"
             )
+
+_STAGE_LABELS = {
+    "agent": "正在理解问题",
+    "decide": "判断要不要查法规",
+    "law_graph": "查条文引用关系",
+    "retrieve": "检索法规库",
+    "rerank": "精排候选条文",
+    "generate": "撰写答案",
+    "finalize": "整理出处",
+}
+
+
+def _push_stage(thread_id: str, stage: str, label: str = "", **extra) -> None:
+    """把一条阶段事件推进流式队列（前端在首字前显示"正在做什么"）。
+
+    为什么要这个：检索 60ms 就完成了，但生成要等 1s 以上才出第一个字。这 1.4s
+    里前端只有一个闪的光标，用户看到的就是"卡住"。把"检索→精排→撰写"这些
+    真实阶段推出去，同样的等待会变成进度。
+
+    事件是 dict，靠类型和文本区分；main1 见 dict 就原样下发给 SSE。
+    """
+    if not thread_id:
+        return
+    q = _TOKEN_BUS.get(thread_id)
+    if q is None:
+        return
+    try:
+        q.put_nowait({"stage": stage,
+                      "label": label or _STAGE_LABELS.get(stage, "处理中"),
+                      **extra})
+    except Exception:          # noqa: BLE001 —— 阶段事件丢了不影响答案
+        pass
+
 
 # 只有检索类工具才需要 original_query
 SEARCH_TOOLS = {"search_knowledge_base"}
@@ -1623,6 +1658,10 @@ if LLM_PROVIDER == "hybrid":
         # 本机吃不住就调回 2048，同时把 memory_context 里 hybrid 的窗口改回 3。
         num_ctx=int(os.getenv("RAG_LOCAL_NUM_CTX") or 4096),
         timeout=60,
+        # Ollama 默认 keep_alive=5m，闲五分钟就把 7B 从显存里卸掉；下一次请求要
+        # 重新加载，实测首字延迟 12.8s（2026-12-03，RTX 3060 6G / Q4_K_M 5.25G）。
+        # 用户"问一句、想一想、再问一句"的节奏正好落在这个坑里。常驻把这段彻底消掉。
+        keep_alive=(os.getenv("RAG_LOCAL_KEEP_ALIVE") or "30m"),
     )
     local_llm = ChatOllama(**_ollama_kwargs)
     # 生成阶段必须用「不绑工具」的实例：Ollama 一旦 bind_tools 就会吞掉 token 流
@@ -1861,14 +1900,21 @@ async def _maybe_update_summary(thread_id: str, total_turns: int) -> None:
     if not text:
         return
 
-    # 实体名兜底：模型再怎么被要求"保留人名"都会漏。漏了之后下一轮问"它几岁"，
-    # 指代就断了，而且摘要读起来很通顺，没人会发现名字已经没了。
+    # 实体名兜底：模型被要求"保留人名"也照样会漏，一漏，下一轮"它几岁"的指代就断了；
+    # 而且摘要读起来通顺，没人会发现名字已经没了。
     # 依据取「旧摘要 + 本批原文」，缺哪个实体就补到末尾。
+    #
+    # ⚠️ 这里原来传的是 KNOWN_ENTITIES——那张 29 条 demo 词表（小智/加里奥/番茄炒蛋）
+    # 在 2026-11-25 的清洗里已经删了，引用它的结果是 NameError，被 _schedule_summary
+    # 的 except 吞成一条 warning（2026-12-01 18:46 日志实测 4 次）。后果不是报错，
+    # 是**摘要从此静默停止更新**：滑出窗口的轮次再也没人接住。
+    # 现在复用代词消解那套法名抽取：法律场景的"实体"就是法名/条号，
+    # 不需要、也不该再维护第二张词表。
     evidence_text = "\n".join(
         [(stored.get("summary") or "")]
         + [f"{r.get('question', '')}\n{r.get('answer', '')}" for r in rows]
     )
-    text = ensure_summary_entities(text, evidence_text, KNOWN_ENTITIES)
+    text = ensure_summary_entities(text, evidence_text, _law_entities_in(evidence_text))
 
     _mem.save_summary(thread_id, text, target)
     if len(_SUMMARY_MEMORY) > 512:                    # 极简 LRU：防长跑后无限增长
@@ -2597,6 +2643,8 @@ async def agent_node(state: AgentState, config: RunnableConfig = None):
             return {"messages": [AIMessage(content=refusal)]}
 
     logger.info("💧 阶段2：纯流式生成（不绑定工具，逐 token 推送）")
+    # 这一行是首字前最后一条进度：prefill 期间用户看到的是"撰写答案"而不是空转
+    _push_stage(thread_id, "generate")
 
     base_prompt = SYSTEM_PROMPT_ANSWER_WITH_DOCS if already_retrieved else SYSTEM_PROMPT_ANSWER_NO_DOCS
     # 摘要只拼在**生成阶段**，不参与检索决策：如果把它塞进决策 prompt，
@@ -3253,6 +3301,15 @@ async def stream_conversation(user_input: str, thread_id: str = "test_user",
     previous = _TOKEN_BUS.get(thread_id)
     _TOKEN_BUS[thread_id] = q
 
+    # 把图执行中的每个阶段接到 SSE 上。只在真实请求里挂：无 trace 时 current()
+    # 返回全局单例，挂上去会把本会话的事件推给别的会话。
+    if _obs.active():
+        _obs.current().on_stage = lambda name: _push_stage(
+            thread_id, name, _STAGE_LABELS.get(name, "处理中")
+        )
+    # 第一帧就告诉前端"已收到"，别让它对着空气等
+    _push_stage(thread_id, "received", "已收到问题")
+
     errors: List[BaseException] = []
 
     async def _runner():
@@ -3275,6 +3332,11 @@ async def stream_conversation(user_input: str, thread_id: str = "test_user",
             item = await q.get()
             if item is _STREAM_END:
                 break
+            # 阶段事件（dict）不是正文：既不算"第一个 token"，也不算字数。
+            # 混进去会让首字延迟恒等于 0.02s，指标彻底失效。
+            if isinstance(item, dict):
+                yield item
+                continue
             if first_at is None:
                 first_at = time.monotonic()
             emitted += len(item)

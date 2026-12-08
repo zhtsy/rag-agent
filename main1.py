@@ -133,6 +133,83 @@ app = FastAPI(
 )
 
 
+async def _warm_local_model() -> None:
+    """启动后在后台把本地生成模型拉进显存（只在 hybrid 档需要）。
+
+    为什么值得单独做：Ollama 是懒加载的，进程起来了模型还没在显存里。第一个
+    提问的人要替所有人付这 10 秒（实测首字 9.6s vs 热态 2.1s），而这 10 秒
+    跟他的问题毫无关系。挪到启动阶段，用户就感觉不到了。
+
+    失败不致命：预热只是提前加载；真失败了，第一次真实请求会自己加载。
+    所以这里只 warning，绝不让启动失败。
+    """
+    if (os.getenv("RAG_LLM_PROVIDER") or "").strip().lower() != "hybrid":
+        return
+
+    def _call() -> float:
+        import urllib.request
+        base = (
+            os.getenv("OLLAMA_BASE_URL")
+            or os.getenv("OLLAMA_HOST")
+            or "http://127.0.0.1:11434"
+        ).strip().rstrip("/")
+        model = (os.getenv("RAG_LOCAL_LLM_MODEL") or "qwen2.5:7b").strip()
+        # prompt 必须接近真实长度：只发一句"你好"，prefill 只要几毫秒，
+        # 第一问仍要独自承担 1.9k token 的 prefill（实测 15.7s）；
+        # 用 ~1500 字的假证据，把这一步也挪到启动阶段。
+        warm = "【资料1】" + "劳动合同法第十九条　试用期最长不得超过六个月。" * 46
+        body = json.dumps({
+            "model": model,
+            "prompt": warm,
+            "stream": False,
+            "keep_alive": os.getenv("RAG_LOCAL_KEEP_ALIVE") or "30m",
+            # num_ctx 必须与生产一致：Ollama 把它算进"模型加载参数"，
+            # 变了就会重载整个模型（实测首次请求多花 ~12s）。
+            "options": {"num_predict": 1,
+                        "num_ctx": int(os.getenv("RAG_LOCAL_NUM_CTX") or 4096)},
+        }).encode()
+        req = urllib.request.Request(
+            base + "/api/generate",
+            data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        began = time.perf_counter()
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            resp.read()
+        return time.perf_counter() - began
+
+    async def _run() -> None:
+        # 先预热"图 + Redis 检查点"：进程起来后第一个请求还要花约 4s 做
+        # 图编译与 checkpointer 首次连接（这段时间日志里一行都没有，最难查）。
+        # 法名门禁索引首次构建要扫全库元数据（496 文件 / 32,492 块，实测 2.7s）
+        try:
+            from rag_agent import _meta_index
+            await asyncio.to_thread(_meta_index)
+            logger.info("🔥 法名门禁索引预热完成")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"⚠️ 门禁索引预热失败（不影响服务）: {type(e).__name__}: {e}")
+        try:
+            from rag_agent import app as _graph, _seed_messages
+            await _seed_messages("warmup-probe")
+            await _graph.aget_state({"configurable": {"thread_id": "warmup-probe"}})
+            logger.info("🔥 图与检查点预热完成")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"⚠️ 图预热失败（不影响服务）: {type(e).__name__}: {e}")
+        try:
+            cost = await asyncio.to_thread(_call)
+            logger.info(f"🔥 本地模型预热完成（{cost:.1f}s），首问不必再等加载")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                f"⚠️ 本地模型预热失败（不影响服务，首问会自行加载）: "
+                f"{type(e).__name__}: {e}"
+            )
+
+    asyncio.create_task(_run())
+
+
+app.on_event("startup")(_warm_local_model)   # FastAPI 0.141 移除了 add_event_handler
+
+
 def _log_effective_config() -> None:
     """启动时把**实际生效**的检索参数喊出来，一行。
 
@@ -700,6 +777,11 @@ async def chat_stream_endpoint(request: ChatRequest, http_request: Request):
         try:
             async for chunk in stream_conversation(request.message, session_id, user_id=user_id):
                 if not chunk:
+                    continue
+                # 阶段事件（dict）不是答案正文：原样下发，不进 pieces、不落库
+                if isinstance(chunk, dict):
+                    yield _sse(chunk)
+                    await asyncio.sleep(0.01)
                     continue
                 pieces.append(chunk)
                 yield _sse({"text": chunk})

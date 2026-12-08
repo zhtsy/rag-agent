@@ -62,7 +62,7 @@ QUESTION_MAX = 40   # 日志里只留问题前缀：够定位，又不会把长�
 class Trace:
     """一次请求的计时容器。同名阶段可重复进入，耗时**累加**、次数单独记。"""
 
-    __slots__ = ("rid", "question", "t0", "stages", "calls", "notes")
+    __slots__ = ("rid", "question", "t0", "stages", "calls", "notes", "on_stage")
 
     def __init__(self, question: str = "") -> None:
         self.rid = uuid.uuid4().hex[:12]
@@ -71,6 +71,8 @@ class Trace:
         self.stages: Dict[str, float] = {}
         self.calls: Dict[str, int] = {}
         self.notes: Dict[str, Any] = {}
+        # 阶段进入回调：给流式层推 SSE 用。默认 None，脚本/评测里零开销。
+        self.on_stage = None
 
     def elapsed_ms(self) -> float:
         return round((time.perf_counter() - self.t0) * 1000, 1)
@@ -91,6 +93,12 @@ class Trace:
         用 finally 记时，即使抛出异常这段也会被记上（异常路径的耗时同样是信息，
         而且"失败得慢"往往比"成功得慢"更值得查）。
         """
+        # 先通知（进入即通知，不能等退出：UI 要的是"现在在干什么"）
+        if self.on_stage is not None:
+            try:
+                self.on_stage(name)
+            except Exception:      # noqa: BLE001 —— 推送失败绝不能影响主流程
+                pass
         began = time.perf_counter()
         try:
             yield self
@@ -137,6 +145,15 @@ def stage(name: str):
     else:
         with trace.stage(name):
             yield trace
+
+
+def active() -> bool:
+    """当前是否处在一个真实请求里（脚本/单测中为 False）。
+
+    判断这个是为了不把回调挂到全局的 _DETACHED 上——那是所有无 trace 调用共用的
+    单例，挂上去会把 A 请求的阶段事件推给 B 会话。
+    """
+    return _current.get() is not None
 
 
 _WARNED: Dict[str, bool] = {}

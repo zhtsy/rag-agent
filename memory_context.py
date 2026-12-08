@@ -196,7 +196,20 @@ def ensure_summary_entities(
     src = str(source_text or "")
     if not src:
         return text
-    missing = [e for e in known_entities if e and e in src and e not in text]
+
+    # ⚠️ 比对前要去掉书名号和空白：法名抽取（_law_entities_in）返回的是
+    # "劳动合同法第十九条" 这种规范化串，而原文写的是 "《劳动合同法》第十九条"。
+    # 直接用子串匹配会**一条都命中不了**，兜底等于没做（2026-12-02 实测：
+    # 抽取正常，但【涉及实体】一行永远不出现）。
+    def _norm(s: str) -> str:
+        return (s or "").replace("《", "").replace("》", "").replace(" ", "").replace("\u3000", "")
+
+    norm_src = _norm(src)
+    norm_text = _norm(text)
+    missing = [
+        e for e in known_entities
+        if e and _norm(e) in norm_src and _norm(e) not in norm_text
+    ]
     if not missing:
         return text
     return f"{text}\n【涉及实体】{'、'.join(missing)}"
@@ -212,8 +225,22 @@ def render_summary_block(summary: str, max_chars: int = 600) -> str:
     text = str(summary or "").strip()
     if not text:
         return ""
-    if len(text) > max_chars:
+
+    # 【涉及实体】是 ensure_summary_entities 追加在末尾的兜底行，必须给它留位置。
+    # 若直接对整段按 max_chars 截断，摘要正文一旦顶格，这一行会被 smart_truncate
+    # 优先切掉（它没有句末标点，只能退到顿号），兜底就白做了。
+    # 所以先把实体行摘出来，正文按「上限 − 实体行长度」截，再拼回去。
+    body, sep, ents = text.partition("【涉及实体】")
+    if sep and ents.strip():
+        ents_line = "【涉及实体】" + ents.strip()
+        body = body.strip()
+        budget = max(80, max_chars - len(ents_line) - 1)
+        if len(body) > budget:
+            body = smart_truncate(body, budget)
+        text = f"{body}\n{ents_line}" if body else ents_line
+    elif len(text) > max_chars:
         text = smart_truncate(text, max_chars)
+
     return (
         "【更早的对话摘要】（这是本次会话中已经被压缩的历史，"
         "只用于理解指代和延续任务；它不是本轮问题的证据，"
