@@ -1,0 +1,238 @@
+{
+  "total": 12,
+  "passed": 12,
+  "accuracy": 1.0,
+  "by_cat": {
+    "元数据": {
+      "passed": 3,
+      "total": 3
+    },
+    "计算": {
+      "passed": 3,
+      "total": 3
+    },
+    "精确条号": {
+      "passed": 1,
+      "total": 1
+    },
+    "常规检索": {
+      "passed": 3,
+      "total": 3
+    },
+    "不查": {
+      "passed": 2,
+      "total": 2
+    }
+  },
+  "results": [
+    {
+      "id": "TL01",
+      "cat": "元数据",
+      "question": "你们知识库里收录了哪些关于增值税的法律法规？",
+      "expected": [
+        "list_laws"
+      ],
+      "tools": [
+        "list_laws"
+      ],
+      "status": "answered",
+      "answer": "知识库中收录了一部名称含有“增值税”的法律法规，即《土地增值税暂行条例》。不过，《土地增值税暂行条例》主要是关于土地增值税的规定，并非直接针对增值税的一般性规定。如果您需要了解更详细的增值税相关法律法规，可能还需要查阅其他专门针对增值税的法规文件。",
+      "elapsed_s": 6.1,
+      "tool_hit": true,
+      "no_forbidden": true,
+      "step_ok": true,
+      "passed": true
+    },
+    {
+      "id": "TL02",
+      "cat": "元数据",
+      "question": "有没有关于外卖骑手的条例？",
+      "expected": [
+        "list_laws"
+      ],
+      "tools": [
+        "list_laws"
+      ],
+      "status": "missed",
+      "answer": "根据知识库中的信息，没有找到名称包含“外卖骑手”的法规。这些法规涵盖了多个领域和主题，如专利法、个人信息保护法、产品质量法等，并未专门针对外卖骑手制定相关条例。不过，与劳动权益、交通安全等相关法律法规可能间接涉及外卖骑手的权利和义务。",
+      "elapsed_s": 3.3,
+      "tool_hit": true,
+      "no_forbidden": true,
+      "step_ok": true,
+      "passed": true
+    },
+    {
+      "id": "TL03",
+      "cat": "元数据",
+      "question": "给我一份知识产权方面的法规目录",
+      "expected": [
+        "list_laws"
+      ],
+      "tools": [
+        "list_laws"
+      ],
+      "status": "answered",
+      "answer": "知识库中收录了四部与知识产权相关的法规，分别是：\n\n1. 最高人民法院、最高人民检察院关于办理侵犯知识产权刑事案件具体应用法律若干问题的解释；\n2. 最高人民法院、最高人民检察院关于办理侵犯知识产权刑事案件适用法律若干问题的解释；\n3. 最高人民法院关于审查知识产权纠纷行为保全案件适用法律若干问题的规定；\n4. 最高人",
+      "elapsed_s": 4.4,
+      "tool_hit": true,
+      "no_forbidden": true,
+      "step_ok": true,
+      "passed": true
+    },
+    {
+      "id": "TC01",
+      "cat": "计算",
+      "question": "100000的20%是多少？",
+      "expected": [
+        "calculate"
+      ],
+      "tools": [
+        "calculate"
+      ],
+      "status": "ungrounded",
+      "answer": "100000的20%是20000。",
+      "elapsed_s": 2.1,
+      "tool_hit": true,
+      "no_forbidden": true,
+      "step_ok": true,
+      "passed": true
+    },
+    {
+      "id": "TC02",
+      "cat": "计算",
+      "question": "8000乘以3等于多少",
+      "expected": [
+        "calculate"
+      ],
+      "tools": [
+        "calculate"
+      ],
+      "status": "ungrounded",
+      "answer": "8000乘以3等于24000。",
+      "elapsed_s": 1.6,
+      "tool_hit": true,
+      "no_forbidden": true,
+      "step_ok": true,
+      "passed": true
+    },
+    {
+      "id": "TC03",
+      "cat": "计算",
+      "question": "月工资8000元，公司违法解除劳动合同，按经济补偿标准的二倍支付赔偿金，金额是多少？",
+      "expected": [
+        "calculate"
+      ],
+      "tools": [
+        "calculate",
+        "search_knowledge_base"
+      ],
+      "status": "answered",
+      "answer": "根据《中华人民共和国劳动合同法》第八十七条的规定，当用人单位违法解除或者终止劳动合同的，应当依照本法第四十七规定的经济补偿标准的二倍向劳动者支付赔偿金。\n\n对于月工资为8000元的情况，按照经济补偿标准的二倍计算，赔偿金额应为：\n\n\\[ 8000 \\times 2 = 16000 \\text{ 元} \\]\n\n因此，公司",
+      "elapsed_s": 10.1,
+      "tool_hit": true,
+      "no_forbidden": true,
+      "step_ok": true,
+      "passed": true
+    },
+    {
+      "id": "TA01",
+      "cat": "精确条号",
+      "question": "《劳动合同法》第十九条是怎么规定的？",
+      "expected": [
+        "get_article_text"
+      ],
+      "tools": [
+        "search_knowledge_base"
+      ],
+      "status": "answered",
+      "answer": "《劳动合同法》第十九条规定了不同期限劳动合同对应的试用期长度：\n\n- 劳动合同期限三个月以上不满一年的，试用期不得超过一个月；\n- 劳合同期限一年以上不满三年的，试用期不得超过二个月；\n- 三年以上固定期限和无固定期限的劳动合同，试用期不得超过六个月。\n\n此外，同一用人单位与同一劳动者只能约定一次试用期。以完成一定工作",
+      "elapsed_s": 7.9,
+      "tool_hit": true,
+      "no_forbidden": true,
+      "step_ok": true,
+      "passed": true
+    },
+    {
+      "id": "TS01",
+      "cat": "常规检索",
+      "question": "试用期最长可以多久？",
+      "expected": [
+        "search_knowledge_base"
+      ],
+      "tools": [
+        "search_knowledge_base"
+      ],
+      "status": "answered",
+      "answer": "根据《中华人民共和国劳动法》和《中华人民共和国劳动合同法》，试用期最长不得超过六个月。具体规定如下：\n\n- 劳动合同期限三个月以上不满一年的，试用期不得超过一个月；\n- 劳动合同期限一年以上不满三年的，试用期不得超过二个月；\n- 三年以上固定期限和无固定期限的劳动合同，试用期不得超过六个月。\n\n请注意，这些规定确保了试",
+      "elapsed_s": 7.9,
+      "tool_hit": true,
+      "no_forbidden": true,
+      "step_ok": true,
+      "passed": true
+    },
+    {
+      "id": "TS02",
+      "cat": "常规检索",
+      "question": "民法典关于违约金过高是怎么规定的",
+      "expected": [
+        "search_knowledge_base"
+      ],
+      "tools": [
+        "search_knowledge_base"
+      ],
+      "status": "answered",
+      "answer": "根据《最高人民法院关于适用〈中华人民共和国民法典〉合同编通则若干问题的解释》的相关规定：\n\n- **第六十五条**：当事人主张约定的违约金过分高于违约造成的损失，请求予以适当减少的，人民法院应当以民法典第五百八十四条规定的损失为基础，兼顾合同主体、交易类型、合同的履行情况、当事人的过错程度、履约背景等因素，遵循公平原则",
+      "elapsed_s": 20.3,
+      "tool_hit": true,
+      "no_forbidden": true,
+      "step_ok": true,
+      "passed": true
+    },
+    {
+      "id": "TS03",
+      "cat": "常规检索",
+      "question": "公司不给加班费怎么办",
+      "expected": [
+        "search_knowledge_base"
+      ],
+      "tools": [
+        "search_knowledge_base"
+      ],
+      "status": "answered",
+      "answer": "根据《中华人民共和国劳动合同法》第八十五条的规定，如果公司不给加班费，你可以采取以下步骤：\n\n1. **了解法律规定**：用人单位应当按照国家规定及时足额支付劳动者加班费。如果公司未按规定支付加班费，劳动行政部门有权责令其限期支付，并可要求按应付金额的百分之五十以上百分之一百以下的标准加付赔偿金。\n\n2. **收集证据",
+      "elapsed_s": 13.3,
+      "tool_hit": true,
+      "no_forbidden": true,
+      "step_ok": true,
+      "passed": true
+    },
+    {
+      "id": "TN01",
+      "cat": "不查",
+      "question": "你好",
+      "expected": [],
+      "tools": [],
+      "status": "ungrounded",
+      "answer": "你好！有什么可以帮助你的吗？",
+      "elapsed_s": 1.2,
+      "tool_hit": true,
+      "no_forbidden": true,
+      "step_ok": true,
+      "passed": true
+    },
+    {
+      "id": "TN02",
+      "cat": "不查",
+      "question": "谢谢",
+      "expected": [],
+      "tools": [],
+      "status": "ungrounded",
+      "answer": "不客气！有什么其他问题可以帮忙吗？",
+      "elapsed_s": 1.4,
+      "tool_hit": true,
+      "no_forbidden": true,
+      "step_ok": true,
+      "passed": true
+    }
+  ]
+}
